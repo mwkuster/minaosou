@@ -27,7 +27,8 @@ A terminal client for [WaniKani](https://www.wanikani.com/) — do your kanji an
 - Review schedule for the next 24 hours (Ctrl-v)
 - Session timer in the top-right corner, counting up from the start of the session and stopping when the last item is answered
 - Optional pronunciation audio via an external player (Ctrl-p), with an opt-in auto-play on a reading question's first appearance (`audio_autoplay`)
-- Submits results back to WaniKani at the end of each batch; post-submit list shows the resulting SRS stage per item, with incorrect items highlighted
+- Submits results back to WaniKani at the end of each batch, or — with `submit_as_you_go` — each review as soon as its item is completed; the post-submit list shows the resulting SRS stage per item, with incorrect items highlighted
+- Answered reviews survive a lost connection: they are saved before they are sent and retried in the background until WaniKani has them
 - Configurable batch size (0 = all available reviews)
 - Wrong-answer screen auto-surfaces the relevant mnemonic, flags visually-similar-kanji mix-ups by name, and shows the components that build the answer — component kanji and their meanings/readings for vocabulary, component radicals and their meanings for kanji; scrollable if it doesn't fit
 - End-of-session accuracy breakdown by subject type and SRS stage, each row with the average time spent per item
@@ -98,6 +99,7 @@ batch_size=10
 requeue_after=7
 audio_player=mpv --really-quiet
 audio_autoplay=false
+submit_as_you_go=false
 ```
 
 | Key | Default | Description |
@@ -107,6 +109,7 @@ audio_autoplay=false
 | `requeue_after` | 7 | Positions later to requeue a missed item |
 | `audio_player` | — | Command to play audio; URL appended as last argument |
 | `audio_autoplay` | false | Auto-play a vocabulary reading's audio the first time it comes up each session |
+| `submit_as_you_go` | false | Send each review to WaniKani as soon as its item is completed, instead of all of them at the end of the batch. See [Submitting as you go](#submitting-as-you-go). Also `minaosou study --submit-as-you-go` for a single run |
 
 The token can also be supplied via the `WANIKANI_API_TOKEN` environment variable or the `--token` flag. Priority: `--token` > env var > config file.
 
@@ -171,7 +174,26 @@ Retiring a leech doesn't erase its record, though: if it ever comes up wrong aga
 
 Every WaniKani API call retries automatically on transient failures — connection drops, timeouts, HTTP 429/5xx — with exponential backoff (up to 4 retries, capped at 8s per attempt). It never retries on a 4xx like an expired token, since that can't be fixed by trying again.
 
-If a review submission still fails after those retries (e.g. a longer outage), it's saved to `~/.config/minaosou/pending_reviews.json` instead of being dropped. The next time you run `minaosou study`, pending reviews are resubmitted first, using their original answer time; anything still stuck stays pending for the run after that. Since the assignment is still "available" on WaniKani until its review actually lands, a pending item is also excluded from that session's fresh batch, so you're never asked to re-answer something you already answered.
+Reviews are never sent straight from memory. Each one is first written to an outbox file, `~/.config/minaosou/pending_reviews.json`, then sent, and only removed from the file once WaniKani has confirmed it. So whatever interrupts the sending — the connection dropping, the terminal being closed, the machine losing power — the answer is still on disk.
+
+While reviews cannot get through, minaosou keeps trying in the background (after 2s, 4s, 8s … up to once a minute), and you can keep answering. The top-left corner shows how it stands:
+
+```
+↑ 12 sent · 3 waiting · WaniKani unreachable, retry in 20s · Ctrl-s=retry now
+```
+
+Anything still unsent when you quit is sent at the start of the next `minaosou study`, with the time it was really answered, while that session is already under way. Since an assignment stays "available" on WaniKani until its review lands, an item with a review still in the outbox is left out of the new batch, so you're never asked to re-answer something you already answered.
+
+A review that WaniKani rejects outright is checked against your review queue: if the item is no longer due, an earlier attempt got through and only its confirmation was lost, so it is dropped as recorded. If WaniKani still refuses it for another reason, it stays in the outbox and is tried again next run.
+
+### Submitting as you go
+
+By default nothing is sent until you press `Ctrl-s` on the Done screen, and quitting before that discards the whole batch. With `submit_as_you_go=true` (or `minaosou study --submit-as-you-go`), each review is sent the moment its item is completed — both questions answered correctly — and the Done screen comes up with the results already in, with nothing to confirm.
+
+Two things change with it:
+
+- **Quitting mid-session keeps what you finished.** Completed items are recorded on WaniKani; only items you had not finished (say, meaning answered but reading still open) come back next time.
+- **A large batch no longer waits on the rate limit at the end.** WaniKani takes one review per request and 60 requests a minute, so submitting 80 reviews at once has to pause for most of a minute. Sent as you answer them, they never pile up.
 
 ## TUI keybindings
 
@@ -186,6 +208,7 @@ If a review submission still fails after those retries (e.g. a longer outage), i
 | `Ctrl-p` | Play pronunciation audio (vocabulary, requires `audio_player`) |
 | `Ctrl-u` | User info overlay |
 | `Ctrl-v` | Review schedule overlay |
+| `Ctrl-s` | Retry sending unsent reviews now, instead of waiting for the next automatic attempt |
 | `Esc` / `Ctrl-q` | Quit |
 
 ### Wrong-answer screen
@@ -209,7 +232,7 @@ If a review submission still fails after those retries (e.g. a longer outage), i
 
 | Key | Action |
 |---|---|
-| `Ctrl-s` | Submit batch results to WaniKani (just "finish" in `leeches --study`, never submitted) |
+| `Ctrl-s` | Submit batch results to WaniKani (just "finish" in `leeches --study`, never submitted). Once submitted — or with `submit_as_you_go`, where that happens by itself — retry any unsent reviews now |
 | `Ctrl-n` | Start next batch (if more reviews are available) |
 | `↑↓` / `j` / `k` | Scroll submission details |
 | `Esc` / `Ctrl-q` | Quit |

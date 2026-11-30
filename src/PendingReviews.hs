@@ -1,24 +1,26 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
--- | Review submissions that a study session already answered locally but
--- couldn't get to WaniKani's servers -- every retry inside 'Api.createReview'
--- was exhausted (a longer network outage, the process being killed
--- mid-submit, etc.). The answer isn't lost, just unrecorded, so it's
--- persisted here and retried at the start of the next run instead of being
--- silently dropped.
+-- | The on-disk review outbox: reviews a study session has answered and
+-- WaniKani has not yet confirmed recording.
+--
+-- A review is written here /before/ it is sent and removed once WaniKani
+-- acknowledges it ('SubmitWorker' is the only writer), so whatever interrupts
+-- the sending -- a network outage, the process being killed, the machine
+-- losing power -- leaves the answer on disk for the next run to send.
 module PendingReviews
   ( PendingReview(..)
   , pendingReviewsPath
   , loadPendingReviews
   , savePendingReviews
+  , savePendingReviewsDurably
   , addPending
   , retryCreatedAt
   , clockSkewMargin
   ) where
 
 import qualified Api
-import JsonStore (configFilePath, loadJsonFile, saveJsonFile)
+import JsonStore (configFilePath, loadJsonFile, saveJsonFile, saveJsonFileDurably)
 
 import Data.Aeson (FromJSON(..), ToJSON(..), object, withObject, (.:), (.=))
 import Data.List (unionBy)
@@ -61,6 +63,13 @@ savePendingReviews :: [PendingReview] -> IO ()
 savePendingReviews prs = do
   path <- pendingReviewsPath
   saveJsonFile path prs
+
+-- | The write the review outbox makes: synced to disk, and reporting a
+-- failure instead of hiding it. See 'JsonStore.saveJsonFileDurably'.
+savePendingReviewsDurably :: [PendingReview] -> IO (Either String ())
+savePendingReviewsDurably prs = do
+  path <- pendingReviewsPath
+  either (Left . show) Right <$> saveJsonFileDurably path prs
 
 -- | Merge freshly-failed submissions into an existing pending list, keyed by
 -- assignment id -- an assignment can only be due once at a time, so if it's

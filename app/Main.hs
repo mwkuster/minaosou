@@ -7,22 +7,22 @@ import qualified ForecastCache
 import qualified History
 import qualified PendingReviews
 import qualified Srs
+import qualified SubmitWorker
 import qualified Tui
 import Util (groupDigits, isRateLimit, median, shortErr, strPadLeft, strPadRight, trySync)
 
 import Control.Applicative ((<|>))
-import Control.Concurrent.Async (mapConcurrently)
-import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
-import Control.Exception (SomeException, bracket_, try)
+import Control.Exception (SomeException, finally, try)
+import Control.Monad (forM_, when)
 import System.Environment (lookupEnv)
 import System.Exit (die)
 
 import Data.Time (addUTCTime, diffUTCTime, getCurrentTime, getCurrentTimeZone, utcToLocalTime, TimeZone, UTCTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
-import Data.List (nub, partition, sort, sortOn)
+import Data.List (intercalate, nub, sort, sortOn)
 import Data.Maybe (fromMaybe, isJust)
 import Numeric (showFFloat)
-import System.IO (hFlush, hPutStr, hPutStrLn, stderr)
+import System.IO (hFlush, hPutStr, hPutStrLn, stderr, stdout)
 import Data.Map.Strict qualified as M
 import qualified Data.Set as Set
 import qualified Data.Text as T
@@ -103,7 +103,8 @@ main = do
                         pure Tui.SubmitResult
                           { Tui.srMessage = "Practice recorded locally (not submitted to WaniKani)."
                           , Tui.srHasMore = not (null restIds)
-                          , Tui.srDetails = map (fmtLeechPractice asgToInfo) subs
+                          , Tui.srDetails = [ (Tui.subAssignmentId s, fmtLeechPractice asgToInfo s) | s <- subs ]
+                          , Tui.srPending = 0
                           }
 
                   (wantsMore, sessionCounts) <-
@@ -113,9 +114,10 @@ main = do
                         , Tui.scAudioPlayer   = audioPlayer
                         , Tui.scAudioAutoplay = audioAutoplay
                         , Tui.scPracticeOnly  = True
+                        , Tui.scSubmitAsYouGo = False
                         }
                       user summary0 now tz allSubjMap subjToAsg priorWrong leechSubjects
-                      refreshSummary submitPractice (submitSynonymWith t)
+                      refreshSummary submitPractice (submitSynonymWith t) Tui.noSync
                   now2 <- getCurrentTime
                   -- 'Nothing' means the practice round was abandoned before
                   -- finishing; leave the leech history untouched rather than
@@ -142,227 +144,177 @@ main = do
             audioAutoplay = fromMaybe False (Config.cfgAudioAutoplay cfg)
             raw = fromMaybe 10 batchSize
             n   = if raw == 0 then maxBound else raw
+            -- Send each review as its item is completed, instead of all of
+            -- them at the end of the batch.
+            asYouGo =
+              Cli.studySubmitAsYouGo studyOpts
+              || fromMaybe False (Config.cfgSubmitAsYouGo cfg)
         now  <- getCurrentTime
         tz   <- getCurrentTimeZone
         user <- Api.getUser t
         summary <- Api.getSummary t
         userSynonyms <- Api.getMeaningSynonyms t
 
-        -- A create-review POST can throw on the client side (timeout,
-        -- connection closed) even though WaniKani already processed it --
-        -- the response just never made it back. Resubmitting that one is
-        -- pointless: the assignment is no longer "available" once a review
-        -- is recorded for it, so WaniKani will keep rejecting the retry
-        -- forever. Split out any "failure" that's actually already recorded
-        -- on WaniKani's side so it gets dropped instead of stuck retrying.
-        let dropAlreadyRecorded failed
-              | null failed = pure (failed, 0 :: Int)
-              | otherwise = do
+        -- Reviews an earlier run answered but did not get to WaniKani. The
+        -- worker starts with them queued, so they go out in the background
+        -- while this session is already under way.
+        leftovers <- PendingReviews.loadPendingReviews
+        when (not (null leftovers)) $
+          putStrLn $ "Sending " <> show (length leftovers)
+                  <> " review(s) an earlier session could not get to WaniKani."
+
+        let deps = SubmitWorker.Deps
+              { SubmitWorker.dPost = \p createdAt ->
+                  Api.createReview t
+                    (PendingReviews.prAssignmentId p)
+                    (PendingReviews.prWrongMeaning p)
+                    (PendingReviews.prWrongReading p)
+                    createdAt
+              , SubmitWorker.dStillAvailable = \ids -> do
                   now' <- getCurrentTime
-                  -- The availability check is itself a network call, and the
-                  -- usual reason a batch failed is that the network is down --
-                  -- in which case this call fails too. It must never abort the
-                  -- caller, which is about to persist these failures for
-                  -- retry: losing an answered review is far worse than a
-                  -- redundant retry next run. So on any error, prune nothing
-                  -- and treat every failure as genuine.
-                  result <- trySync (Api.getStillAvailableAssignmentIds t now'
-                              (map PendingReviews.prAssignmentId failed))
-                  case result of
-                    Left _              -> pure (failed, 0)
-                    Right stillAvailable ->
-                      let (genuine, alreadyRecorded) =
-                            partition
-                              (\p -> PendingReviews.prAssignmentId p `Set.member` stillAvailable)
-                              failed
-                      in pure (genuine, length alreadyRecorded)
+                  Api.getStillAvailableAssignmentIds t now' ids
+              , SubmitWorker.dPersist  = PendingReviews.savePendingReviewsDurably
+              , SubmitWorker.dNow      = getCurrentTime
+              , SubmitWorker.dBackoff  = SubmitWorker.defaultBackoff
+              , SubmitWorker.dWaveSize = SubmitWorker.defaultWaveSize
+              }
 
-            -- Resubmit anything left over from a previous run's network
-            -- trouble, using each item's original 'prCreatedAt' (the review
-            -- really happened then, not now). Returns the assignment ids
-            -- that are still failing after this attempt, so this run's
-            -- fresh batch doesn't ask about them again.
-            retryPendingReviews = do
-              pending <- PendingReviews.loadPendingReviews
-              if null pending
-                then pure Set.empty
-                else do
-                  (toRetry, droppedN) <- dropAlreadyRecorded pending
-                  retryAt <- getCurrentTime
-                  outcomes <- mapConcurrentlyN maxParallelSubmits (postPendingReview retryAt) toRetry
-                  let stillFailing = [ p | (p, Left _) <- outcomes ]
-                      succeededN   = length outcomes - length stillFailing
-                  PendingReviews.savePendingReviews stillFailing
-                  putStrLn $
-                    "Retrying " <> show (length toRetry)
-                    <> " review(s) that failed to reach WaniKani last time: "
-                    <> show succeededN <> " succeeded"
-                    <> ( if droppedN == 0
-                           then ""
-                           else ", " <> show droppedN
-                             <> " were already recorded on WaniKani (dropped)"
-                       )
-                    <> ( if null stillFailing
-                           then "."
-                           else ", " <> show (length stillFailing)
-                             <> " still failing (will retry again next run)."
-                       )
-                  pure (Set.fromList (map PendingReviews.prAssignmentId stillFailing))
-
-            postPendingReview retryAt p = do
-              r <- tryCreateReview t
-                     (PendingReviews.prAssignmentId p)
-                     (PendingReviews.prWrongMeaning p)
-                     (PendingReviews.prWrongReading p)
-                     (PendingReviews.retryCreatedAt retryAt p)
-              pure (p, r)
-
-        stillPendingIds <- retryPendingReviews
-
-        let runBatch = do
-              now2 <- getCurrentTime
-              asAll <- Api.getAvailableAssignments t now2 n
-              -- Assignments we already answered last run but couldn't submit
-              -- (still stuck in the pending file after retryPendingReviews)
-              -- stay "available" on WaniKani's side since they were never
-              -- recorded -- exclude them so this session doesn't ask again
-              -- for an answer it already has.
-              let as = filter (\a -> not (Api.asId a `Set.member` stillPendingIds)) asAll
-              if null as
-                then putStrLn "No reviews available right now."
-                else do
-                  let subjectIds = map Api.asSubjectId as
-                      subjToAsg  = M.fromList [ (Api.asSubjectId a, a) | a <- as ]
-                  subjects <- applyStudyMaterials userSynonyms
-                                <$> Api.getSubjectsByIds t subjectIds
-                  allSubjMap <- fetchSubjectContext t userSynonyms subjects
-                  let asgToInfo  = M.fromList
-                        [ (Api.asId asg, (subj, asg))
-                        | subj <- subjects
-                        , Just asg <- [M.lookup (Api.subjId subj) subjToAsg]
-                        ]
-                  let audioPlayer = Config.cfgAudioPlayer cfg
-                  let refreshSummary = do
-                        now' <- getCurrentTime
-                        summary' <- Api.getSummary t
-                        pure (now', summary')
-                  history <- History.loadHistory
-                  let priorWrong = History.historyCounts history
-                  (wantsMore, sessionCounts) <-
-                    Tui.runStudyTui
-                      Tui.StudyConfig
-                        { Tui.scRequeueAfter  = rqAfter
-                        , Tui.scAudioPlayer   = audioPlayer
-                        , Tui.scAudioAutoplay = audioAutoplay
-                        , Tui.scPracticeOnly  = False
-                        }
-                      user summary now tz allSubjMap subjToAsg priorWrong subjects
-                      refreshSummary (submitBatch asgToInfo) (submitSynonymWith t)
-                  now3 <- getCurrentTime
-                  -- 'Nothing' means the batch was never submitted; don't
-                  -- record its misses in the leech history.
-                  case sessionCounts of
-                    Nothing -> pure ()
-                    Just cs -> History.saveHistory (History.mergeSession now3 cs history)
-                  if wantsMore then runBatch else pure ()
-
-            -- The actual submission work, isolated so 'submitBatch' can wrap
-            -- it in its own 'try' -- everything here runs inside a forked
-            -- thread with no other safety net, and 'PendingReviews.
-            -- savePendingReviews' only catches 'IOException' specifically,
-            -- so any other exception type (a bug, an unexpected library
-            -- exception, anything not anticipated) would otherwise abort
-            -- silently with no record of where it happened.
-            submitBatchCore asgToInfo report ts subs = do
-              outcomes <- mapConcurrentlyN maxParallelSubmits (postReview report) subs
-              let details   = map (fmtSub asgToInfo) outcomes
-                  succeeded = length [() | (_, Right _) <- outcomes]
-                  failed    = length outcomes - succeeded
-                  newlyFailed =
-                    [ PendingReviews.PendingReview (Tui.subAssignmentId s) (Tui.subWrongMeaning s) (Tui.subWrongReading s) ts
-                    | (s, Left _) <- outcomes
-                    ]
-              -- Some of these "failures" may actually have been recorded by
-              -- WaniKani already (the response was lost after a successful
-              -- POST) -- don't queue those for a retry that can only fail.
-              (genuinelyFailed, droppedN) <- dropAlreadyRecorded newlyFailed
-              let submitMsg = "Submitted " <> show succeeded
-                           <> (if failed == 0
-                                then ""
-                                else " (" <> show failed <> " failed"
-                                  <> (if droppedN == 0
-                                        then ""
-                                        else ", " <> show droppedN <> " already recorded on WaniKani")
-                                  <> (if null genuinelyFailed
-                                        then ""
-                                        else ", saved for automatic retry next run")
-                                  <> ")")
-              if null genuinelyFailed
-                then pure ()
-                else do
-                  existingPending <- PendingReviews.loadPendingReviews
-                  PendingReviews.savePendingReviews (PendingReviews.addPending existingPending genuinelyFailed)
-              pure (details, submitMsg)
-
-            -- Everything in here, the trailing status refresh included, can be
-            -- held back by the rate limiter; pass that on so the TUI can
-            -- count down instead of looking hung.
-            submitBatch asgToInfo report subs =
-              Api.withThrottleListener (report . Tui.RateLimited) $
-                submitBatchReporting asgToInfo report subs
-
-            submitBatchReporting asgToInfo report subs = do
-              ts <- getCurrentTime
-              coreResult <- try (submitBatchCore asgToInfo report ts subs)
-                              :: IO (Either SomeException ([String], String))
-              case coreResult of
-                Left e ->
-                  pure Tui.SubmitResult
-                    { Tui.srMessage = "Submit failed unexpectedly: " <> shortErr e
-                    , Tui.srHasMore = False
-                    , Tui.srDetails = []
-                    }
-                Right (details, submitMsg) -> do
+        SubmitWorker.withWorker deps leftovers $ \worker ->
+          -- Whichever request the limiter holds back -- one of the worker's
+          -- or the status refresh after a batch -- the worker's snapshot is
+          -- where the TUI reads the countdown from.
+          Api.withThrottleListener (SubmitWorker.noteThrottled worker) $ do
+            let runBatch = do
+                  SubmitWorker.beginBatch worker
+                  -- Assignments with a review still in the outbox stay
+                  -- "available" on WaniKani until that review lands. Leave
+                  -- them out, so nothing already answered is asked again.
+                  -- Read before asking what is due: a review delivered in
+                  -- between is then merely left out of this batch, never
+                  -- asked twice.
+                  inOutbox <- SubmitWorker.outboxIds worker
                   now2 <- getCurrentTime
-                  -- The reviews above are already posted; don't let a
-                  -- network blip on this trailing status check throw away
-                  -- those per-item results (that used to surface as a bare
-                  -- "submit failed" with no details at all).
-                  statusResult <- try (do
-                    summary2 <- Api.getSummary t
-                    as2      <- Api.getAvailableAssignments t now2 n
-                    pure (summary2, as2)) :: IO (Either SomeException (Api.Summary, [Api.Assignment]))
-                  let (msg, hasMore) = case statusResult of
-                        Right (summary2, as2) ->
-                          ( submitMsg <> ". Reviews available now: "
-                              <> show (Api.reviewsAvailableNow now2 summary2)
-                          , not (null as2)
-                          )
-                        Left e ->
-                          ( submitMsg <> ". (could not refresh review count: " <> shortErr e <> ")"
-                          , False
-                          )
-                  pure Tui.SubmitResult
-                    { Tui.srMessage = msg
-                    , Tui.srHasMore = hasMore
-                    , Tui.srDetails = details
-                    }
+                  asAll <- Api.getAvailableAssignments t now2 n
+                  let as = filter (\a -> not (Api.asId a `Set.member` inOutbox)) asAll
+                  if null as
+                    then putStrLn "No reviews available right now."
+                    else do
+                      let subjectIds = map Api.asSubjectId as
+                          subjToAsg  = M.fromList [ (Api.asSubjectId a, a) | a <- as ]
+                      subjects <- applyStudyMaterials userSynonyms
+                                    <$> Api.getSubjectsByIds t subjectIds
+                      allSubjMap <- fetchSubjectContext t userSynonyms subjects
+                      let asgToInfo  = M.fromList
+                            [ (Api.asId asg, (subj, asg))
+                            | subj <- subjects
+                            , Just asg <- [M.lookup (Api.subjId subj) subjToAsg]
+                            ]
+                      let audioPlayer = Config.cfgAudioPlayer cfg
+                      let refreshSummary = do
+                            now' <- getCurrentTime
+                            summary' <- Api.getSummary t
+                            pure (now', summary')
+                          hooks = Tui.SyncHooks
+                            { Tui.shEnqueue = \sub -> do
+                                answeredAt <- getCurrentTime
+                                SubmitWorker.enqueue worker [toPending answeredAt sub]
+                            , Tui.shRetryNow = SubmitWorker.retryNow worker
+                            , Tui.shPoll     = pollSync worker asgToInfo
+                            }
+                      history <- History.loadHistory
+                      let priorWrong = History.historyCounts history
+                      (wantsMore, sessionCounts) <-
+                        Tui.runStudyTui
+                          Tui.StudyConfig
+                            { Tui.scRequeueAfter  = rqAfter
+                            , Tui.scAudioPlayer   = audioPlayer
+                            , Tui.scAudioAutoplay = audioAutoplay
+                            , Tui.scPracticeOnly  = False
+                            , Tui.scSubmitAsYouGo = asYouGo
+                            }
+                          user summary now tz allSubjMap subjToAsg priorWrong subjects
+                          refreshSummary (submitBatch asgToInfo) (submitSynonymWith t) hooks
+                      now3 <- getCurrentTime
+                      -- 'Nothing' means no review of the batch was handed
+                      -- over; don't record its misses in the leech history.
+                      case sessionCounts of
+                        Nothing -> pure ()
+                        Just cs -> History.saveHistory (History.mergeSession now3 cs history)
+                      if wantsMore then runBatch else pure ()
 
-            -- No 'created_at': the review is happening now, so WaniKani's own
-            -- clock is the right one to stamp it with -- and the only one it
-            -- will not reject as out of range. The batch's 'ts' is still what
-            -- gets persisted if the submission fails, since a retry next run
-            -- does need to say when the answer really happened.
-            postReview report s = do
-              r <- tryCreateReview t
-                     (Tui.subAssignmentId s)
-                     (Tui.subWrongMeaning s)
-                     (Tui.subWrongReading s)
-                     Nothing
-              report Tui.ReviewPosted :: IO ()
-              pure (s, r)
+                -- Runs in a thread the TUI forked, with no other safety net,
+                -- so nothing may escape it: an exception here would
+                -- otherwise end the submission without a word on screen.
+                -- The reviews themselves are past harm by then -- 'enqueue'
+                -- has them on disk before anything else happens.
+                submitBatch asgToInfo report subs = do
+                  r <- try (submitBatchCore asgToInfo report subs)
+                  case r of
+                    Right result -> pure result
+                    Left (e :: SomeException) ->
+                      pure Tui.SubmitResult
+                        { Tui.srMessage = "Submit failed unexpectedly: " <> shortErr e
+                        , Tui.srHasMore = False
+                        , Tui.srDetails = []
+                        , Tui.srPending = 0
+                        }
 
-        runBatch
+                -- Hand every review of the batch to the worker and wait for
+                -- what becomes of them. With submit_as_you_go most are long
+                -- delivered by now and 'enqueue' skips them; without it this
+                -- is where they are first handed over. Either way it is the
+                -- same path, and the same guarantees.
+                submitBatchCore asgToInfo report subs = do
+                  ts <- getCurrentTime
+                  SubmitWorker.enqueue worker (map (toPending ts) subs)
+                  outcomes <- SubmitWorker.awaitSettled worker
+                                (map Tui.subAssignmentId subs)
+                                (report Tui.ReviewPosted)
+                  let outcomeOf s = M.lookup (Tui.subAssignmentId s) outcomes
+                      details     = [ (Tui.subAssignmentId s, fmtSub asgToInfo s (outcomeOf s)) | s <- subs ]
+                      tally       = submitTally (map outcomeOf subs)
+                      submitMsg   = submitSummary tally
+                  if stPending tally > 0
+                    -- The link is down; asking for the review count now
+                    -- would only wait out the same failure. The TUI asks for
+                    -- this result again once the rest is through.
+                    then pure Tui.SubmitResult
+                           { Tui.srMessage = submitMsg
+                           , Tui.srHasMore = False
+                           , Tui.srDetails = details
+                           , Tui.srPending = stPending tally
+                           }
+                    else do
+                      now2 <- getCurrentTime
+                      -- The reviews above are already posted; don't let a
+                      -- network blip on this trailing status check throw
+                      -- away those per-item results.
+                      statusResult <- try (do
+                        inOutbox <- SubmitWorker.outboxIds worker
+                        summary2 <- Api.getSummary t
+                        as2      <- Api.getAvailableAssignments t now2 n
+                        pure (summary2, filter (\a -> not (Api.asId a `Set.member` inOutbox)) as2))
+                      let (msg, hasMore) = case statusResult of
+                            Right (summary2, as2) ->
+                              ( submitMsg <> ". Reviews available now: "
+                                  <> show (Api.reviewsAvailableNow now2 summary2)
+                              , not (null as2)
+                              )
+                            Left (e :: SomeException) ->
+                              ( submitMsg <> ". (could not refresh review count: " <> shortErr e <> ")"
+                              , False
+                              )
+                      pure Tui.SubmitResult
+                        { Tui.srMessage = msg
+                        , Tui.srHasMore = hasMore
+                        , Tui.srDetails = details
+                        , Tui.srPending = 0
+                        }
+
+            -- Also on the way out of a failure (say, the next batch could
+            -- not be fetched): that is exactly when someone needs telling
+            -- that their unsent reviews are safe.
+            runBatch `finally` farewell worker
 
   case Cli.optCommand opts of
     Cli.Init -> Config.initConfig
@@ -721,13 +673,86 @@ fetchSubjectContext t sms subjects = do
     | s <- subjects ++ compSubjects ++ subCompSubjects ++ amalgSubjects ++ simSubjects
     ]
 
--- | 'Api.createReview', caught: shared by a fresh batch submission
--- ('postReview') and a resubmit of a previously-failed one
--- ('postPendingReview'), which differ only in where the four arguments
--- come from ('Tui.Submission' vs. 'PendingReviews.PendingReview').
-tryCreateReview :: String -> Api.AssignmentId -> Int -> Int -> Maybe UTCTime -> IO (Either SomeException Api.ReviewResult)
-tryCreateReview t assignmentId wrongMeaning wrongReading createdAt =
-  trySync (Api.createReview t assignmentId wrongMeaning wrongReading createdAt)
+-- | A review as the outbox stores it. The time is when it was handed over,
+-- which a later retry passes on as @created_at@ ('PendingReviews.
+-- retryCreatedAt'); a first attempt made right away names no time at all.
+toPending :: UTCTime -> Tui.Submission -> PendingReviews.PendingReview
+toPending ts s =
+  PendingReviews.PendingReview
+    (Tui.subAssignmentId s) (Tui.subWrongMeaning s) (Tui.subWrongReading s) ts
+
+-- | What the TUI shows of the delivery: the worker's state, and the
+-- Done-screen line of each review of this batch that has an outcome. One
+-- that does not belong to the batch on screen (left over from an earlier
+-- run) only shows up in the counts.
+pollSync
+  :: SubmitWorker.Worker
+  -> M.Map Api.AssignmentId (Api.Subject, Api.Assignment)
+  -> IO (SubmitWorker.Snapshot, M.Map Api.AssignmentId String)
+pollSync worker asgToInfo = do
+  snap     <- SubmitWorker.snapshot worker
+  outcomes <- SubmitWorker.outcomes worker
+  let line (p, outcome) = fmtSub asgToInfo (fromPending p) (Just outcome)
+  pure (snap, line <$> M.restrictKeys outcomes (M.keysSet asgToInfo))
+
+fromPending :: PendingReviews.PendingReview -> Tui.Submission
+fromPending p =
+  Tui.Submission
+    (PendingReviews.prAssignmentId p) (PendingReviews.prWrongMeaning p) (PendingReviews.prWrongReading p)
+
+-- | Before the program exits: give reviews that are on their way a moment
+-- to arrive, then say what is left. Anything left is in the outbox file and
+-- goes out at the start of the next run.
+farewell :: SubmitWorker.Worker -> IO ()
+farewell worker = do
+  before <- SubmitWorker.snapshot worker
+  when (SubmitWorker.snQueued before > 0 && SubmitWorker.snLink before == SubmitWorker.Online) $ do
+    putStrLn ("Sending " <> show (SubmitWorker.snQueued before) <> " remaining review(s)…")
+    hFlush stdout
+  after <- SubmitWorker.drain worker farewellSeconds
+  path  <- PendingReviews.pendingReviewsPath
+  when (SubmitWorker.snQueued after > 0) $
+    putStrLn $ show (SubmitWorker.snQueued after)
+            <> " review(s) could not be sent to WaniKani yet. They are saved in " <> path
+            <> " and will be sent the next time you run minaosou study."
+  when (SubmitWorker.snRefused after > 0) $
+    putStrLn $ show (SubmitWorker.snRefused after)
+            <> " review(s) were refused by WaniKani. They are kept in " <> path
+            <> " for another try next run."
+  forM_ (SubmitWorker.snDiskError after) $ \err ->
+    hPutStrLn stderr ("Warning: could not write " <> path <> ": " <> err)
+
+-- | How long 'farewell' waits. Long enough for requests already in flight,
+-- short enough that quitting still feels like quitting.
+farewellSeconds :: Double
+farewellSeconds = 15
+
+-- | How a batch's reviews fared, for the one-line summary.
+data SubmitTally = SubmitTally
+  { stDelivered :: Int
+  , stAlready   :: Int  -- ^ WaniKani had them from an earlier attempt
+  , stRefused   :: Int
+  , stPending   :: Int  -- ^ no outcome yet: saved, still being retried
+  } deriving (Show, Eq)
+
+submitTally :: [Maybe SubmitWorker.Outcome] -> SubmitTally
+submitTally os = SubmitTally
+  { stDelivered = length [ () | Just (SubmitWorker.Delivered _) <- os ]
+  , stAlready   = length [ () | Just SubmitWorker.AlreadyRecorded <- os ]
+  , stRefused   = length [ () | Just (SubmitWorker.Refused _) <- os ]
+  , stPending   = length [ () | Nothing <- os ]
+  }
+
+-- | e.g. @Submitted 18 (2 not sent yet -- saved, retrying)@.
+submitSummary :: SubmitTally -> String
+submitSummary tally =
+  "Submitted " <> show (stDelivered tally)
+  <> (if null notes then "" else " (" <> intercalate ", " notes <> ")")
+  where
+    notes =
+         [ show (stAlready tally) <> " already recorded on WaniKani" | stAlready tally > 0 ]
+      ++ [ show (stRefused tally) <> " refused, kept for next run"   | stRefused tally > 0 ]
+      ++ [ show (stPending tally) <> " not sent yet -- saved, retrying" | stPending tally > 0 ]
 
 -- | "name  status" for a submission, e.g. "字 (word)  incorrect (m:1 r:0)".
 -- Shared base for 'fmtSub' (appends the resulting WaniKani SRS stage) and
@@ -749,14 +774,17 @@ fmtSubBase asgToInfo s =
 
 fmtSub
   :: M.Map Api.AssignmentId (Api.Subject, Api.Assignment)
-  -> (Tui.Submission, Either SomeException Api.ReviewResult)
+  -> Tui.Submission
+  -> Maybe SubmitWorker.Outcome
   -> String
-fmtSub asgToInfo (s, eResult) =
-  fmtSubBase asgToInfo s <> stageSuffix
+fmtSub asgToInfo s outcome =
+  fmtSubBase asgToInfo s <> suffix
   where
-    stageSuffix = case eResult of
-      Right rr -> " → " <> Api.srsStageLabel (Api.rrEndingSrsStage rr)
-      Left  e  -> " (failed: " <> shortErr e <> ")"
+    suffix = case outcome of
+      Just (SubmitWorker.Delivered rr)  -> " → " <> Api.srsStageLabel (Api.rrEndingSrsStage rr)
+      Just SubmitWorker.AlreadyRecorded -> " (already recorded on WaniKani)"
+      Just (SubmitWorker.Refused e)     -> " (refused: " <> e <> ")"
+      Nothing                           -> " (not sent yet)"
 
 -- | Like 'fmtSub', for a leech-only practice round: no WaniKani submission
 -- happened, so there is no ending SRS stage to report.
@@ -795,13 +823,3 @@ subjLabel subj =
                   (m:_) -> T.unpack m
                   []    -> "?"
   in if null chars then meaning else chars <> " (" <> meaning <> ")"
-
--- | Stay well under WaniKani's 60 req/min budget even on big batches.
-maxParallelSubmits :: Int
-maxParallelSubmits = 50
-
--- | Like 'mapConcurrently', but cap the number of in-flight actions at @n@.
-mapConcurrentlyN :: Int -> (a -> IO b) -> [a] -> IO [b]
-mapConcurrentlyN n f xs = do
-  sem <- newQSem n
-  mapConcurrently (\x -> bracket_ (waitQSem sem) (signalQSem sem) (f x)) xs

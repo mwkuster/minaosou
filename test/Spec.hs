@@ -24,6 +24,7 @@ import System.FilePath ((</>))
 import qualified Romaji
 import qualified TuiSpec
 import qualified SrsSpec
+import qualified SubmitWorkerSpec
 import qualified Config
 import qualified History
 import qualified ForecastCache
@@ -36,6 +37,7 @@ main :: IO ()
 main = hspec $ do
   TuiSpec.spec
   SrsSpec.spec
+  SubmitWorkerSpec.spec
   configSpec
   apiSpec
   reviewSubmissionSpec
@@ -265,6 +267,11 @@ configSpec = describe "parseConfig" $ do
       Config.cfgAudioAutoplay (Config.parseConfig "") `shouldBe` Nothing
     it "is Nothing for an unrecognized value" $
       Config.cfgAudioAutoplay (Config.parseConfig "audio_autoplay=maybe") `shouldBe` Nothing
+
+    it "parses submit_as_you_go" $
+      Config.cfgSubmitAsYouGo (Config.parseConfig "submit_as_you_go=true") `shouldBe` Just True
+    it "leaves submit_as_you_go unset when absent, so the default applies" $
+      Config.cfgSubmitAsYouGo (Config.parseConfig "batch_size=5") `shouldBe` Nothing
 
 --------------------------------------------------------------------------------
 -- API JSON parsing tests
@@ -878,6 +885,22 @@ jsonStoreSpec = describe "JsonStore" $ do
     JsonStore.saveJsonFile path ([1, 2] :: [Int])
     JsonStore.saveJsonFile path ([3, 4] :: [Int])
     JsonStore.loadJsonFile [] path >>= (`shouldBe` ([3, 4] :: [Int]))
+
+  describe "saveJsonFileDurably" $ do
+    it "round-trips like the ordinary save" $ withTempDir $ \dir -> do
+      let path = dir </> "outbox.json"
+      r <- JsonStore.saveJsonFileDurably path ([1, 2, 3] :: [Int])
+      either (const False) (const True) r `shouldBe` True
+      JsonStore.loadJsonFile [] path >>= (`shouldBe` ([1, 2, 3] :: [Int]))
+      doesFileExist (path <> ".tmp") >>= (`shouldBe` False)
+
+    -- The ordinary save swallows this. For the review outbox that would
+    -- mean telling nobody that an answered review exists only in memory.
+    it "reports a write that could not happen" $ withTempDir $ \dir -> do
+      let blocker = dir </> "not-a-directory"
+      writeFile blocker "x"
+      r <- JsonStore.saveJsonFileDurably (blocker </> "outbox.json") ([1] :: [Int])
+      either (const True) (const False) r `shouldBe` True
 
   it "creates missing parent directories" $ withTempDir $ \dir -> do
     let path = dir </> "nested" </> "deep" </> "state.json"

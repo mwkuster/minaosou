@@ -12,6 +12,7 @@ import Data.Time (UTCTime(..), addUTCTime, fromGregorian, secondsToDiffTime)
 import Data.Time.LocalTime (utc)
 
 import qualified Api
+import qualified SubmitWorker as SW
 import qualified Tui
 
 --------------------------------------------------------------------------------
@@ -129,6 +130,11 @@ stateWith prog subjToAsg = Tui.AppState
   , Tui.stPracticeOnly  = False
   , Tui.stSubmitProgress = Nothing
   , Tui.stSubmitAttempted = True
+  , Tui.stSubmitAsYouGo = False
+  , Tui.stEnqueued      = S.empty
+  , Tui.stSync          = SW.emptySnapshot
+  , Tui.stSyncLines     = M.empty
+  , Tui.stSubmitPartial = False
   }
 
 --------------------------------------------------------------------------------
@@ -218,6 +224,124 @@ spec = do
       Tui.recordableWrongCounts
         (stateWith (M.fromList [ (sid 1, Tui.Progress True True True 0 0) ]) M.empty)
           { Tui.stSubmitAttempted = True } `shouldBe` Just []
+
+    -- With submit_as_you_go a session abandoned part-way has still handed
+    -- over the items completed so far. Those are recorded on WaniKani and do
+    -- not come back, so their misses have to be counted now or never.
+    describe "abandoned after some reviews were handed over" $ do
+      let prog = M.fromList
+            [ (sid 1, Tui.Progress True True True 2 1)    -- completed, sent
+            , (sid 3, Tui.Progress True True False 1 0)   -- half answered
+            ]
+          st = (stateWith prog M.empty)
+                 { Tui.stSubmitAttempted = False, Tui.stEnqueued = S.fromList [sid 1] }
+      it "records the misses of the items that went out" $
+        Tui.recordableWrongCounts st `shouldBe` Just [(sid 1, 2, 1)]
+      it "leaves out the items that will come back" $
+        fmap (map (\(s, _, _) -> s)) (Tui.recordableWrongCounts st) `shouldBe` Just [sid 1]
+
+  describe "itemComplete" $ do
+    it "needs both questions of a kanji" $ do
+      Tui.itemComplete (Tui.Progress True True False 0 0) `shouldBe` False
+      Tui.itemComplete (Tui.Progress False True True 0 0) `shouldBe` False
+      Tui.itemComplete (Tui.Progress True True True 0 0) `shouldBe` True
+    it "needs only the meaning of a radical" $
+      Tui.itemComplete (Tui.Progress True False False 0 0) `shouldBe` True
+    it "is not affected by how many misses it took" $
+      Tui.itemComplete (Tui.Progress True True True 3 2) `shouldBe` True
+
+  describe "completedUnsent" $ do
+    let mkAsg s a = Api.Assignment { Api.asId = a, Api.asSubjectId = s, Api.asSrsStage = Api.Apprentice }
+        subjToAsg = M.fromList [(sid 1, mkAsg (sid 1) (aid 101)), (sid 3, mkAsg (sid 3) (aid 303))]
+        prog = M.fromList
+          [ (sid 1, Tui.Progress True True True 1 2)
+          , (sid 3, Tui.Progress True True False 0 0)
+          ]
+        st = stateWith prog subjToAsg
+    it "offers a completed item with its wrong counts" $
+      Tui.completedUnsent st `shouldBe` [(sid 1, Tui.Submission (aid 101) 1 2)]
+    it "holds back an item with a question still open" $
+      map fst (Tui.completedUnsent st) `shouldNotContain` [sid 3]
+    it "offers an item only until it has been handed over" $
+      Tui.completedUnsent st { Tui.stEnqueued = S.fromList [sid 1] } `shouldBe` []
+    it "skips a subject with no assignment to review" $
+      Tui.completedUnsent (stateWith prog M.empty) `shouldBe` []
+
+  describe "shownDetails" $ do
+    let st = (stateWith M.empty M.empty)
+               { Tui.stSubmitDetails = [(aid 1, "日  correct (not sent yet)"), (aid 2, "一  correct → Guru")] }
+    it "shows the submit result's lines as they are" $
+      Tui.shownDetails st `shouldBe` ["日  correct (not sent yet)", "一  correct → Guru"]
+    it "replaces a line once WaniKani has confirmed the review" $
+      Tui.shownDetails st { Tui.stSyncLines = M.fromList [(aid 1, "日  correct → Master")] }
+        `shouldBe` ["日  correct → Master", "一  correct → Guru"]
+    it "ignores confirmations of reviews that are not on the list" $
+      Tui.shownDetails st { Tui.stSyncLines = M.fromList [(aid 9, "leftover")] }
+        `shouldBe` ["日  correct (not sent yet)", "一  correct → Guru"]
+
+  describe "syncStatusText" $ do
+    let t0 = UTCTime (fromGregorian 2026 11 30) (secondsToDiffTime 43200)
+        at secs = addUTCTime (fromIntegral (secs :: Int)) t0
+        snap = SW.emptySnapshot
+    it "says nothing before any review is handed over" $
+      Tui.syncStatusText t0 snap `shouldBe` Nothing
+    it "counts what has been sent" $
+      Tui.syncStatusText t0 snap { SW.snSent = 12 } `shouldBe` Just "↑ 12 sent"
+    it "shows reviews on their way" $
+      Tui.syncStatusText t0 snap { SW.snSent = 12, SW.snQueued = 2 }
+        `shouldBe` Just "↑ 12 sent · 2 sending"
+    it "counts down a rate-limit hold" $
+      Tui.syncStatusText (at 18) snap { SW.snQueued = 30, SW.snResumeAt = Just (at 60) }
+        `shouldBe` Just "↑ 30 sending · rate limit, resuming in 42s"
+    it "says when reviews are not getting through, and when it tries next" $
+      Tui.syncStatusText (at 0) snap
+          { SW.snSent = 3, SW.snQueued = 2, SW.snLink = SW.Offline (at 20) "ConnectionTimeout" }
+        `shouldBe` Just "↑ 3 sent · 2 waiting · WaniKani unreachable, retry in 20s · Ctrl-s=retry now"
+    it "does not count down past zero" $
+      Tui.syncStatusText (at 25) snap
+          { SW.snQueued = 2, SW.snLink = SW.Offline (at 20) "ConnectionTimeout" }
+        `shouldBe` Just "↑ 2 waiting · WaniKani unreachable, retrying · Ctrl-s=retry now"
+    it "says why sending stopped" $
+      Tui.syncStatusText t0 snap
+          { SW.snQueued = 4, SW.snLink = SW.Halted "HTTP 401 Unauthorized" }
+        `shouldBe` Just "↑ 4 waiting · sending stopped: HTTP 401 Unauthorized · Ctrl-s=retry"
+    it "mentions reviews WaniKani refused" $
+      Tui.syncStatusText t0 snap { SW.snSent = 9, SW.snRefused = 1 }
+        `shouldBe` Just "↑ 9 sent · 1 refused by WaniKani (kept for next run)"
+    it "warns when unsent reviews could not be saved" $
+      Tui.syncStatusText t0 snap { SW.snQueued = 1, SW.snDiskError = Just "No space left on device" }
+        `shouldBe` Just "↑ 1 sending · ⚠ unsent reviews could not be saved: No space left on device"
+
+  describe "syncNeedsAttention" $ do
+    let t0 = UTCTime (fromGregorian 2026 11 30) (secondsToDiffTime 43200)
+        snap = SW.emptySnapshot
+    it "is quiet while reviews go out normally" $
+      Tui.syncNeedsAttention snap { SW.snSent = 5, SW.snQueued = 2 } `shouldBe` False
+    it "flags reviews stuck behind a dead link" $
+      Tui.syncNeedsAttention snap { SW.snQueued = 2, SW.snLink = SW.Offline t0 "x" } `shouldBe` True
+    it "does not flag a dead link with nothing waiting on it" $
+      Tui.syncNeedsAttention snap { SW.snLink = SW.Offline t0 "x" } `shouldBe` False
+    it "flags a refused review" $
+      Tui.syncNeedsAttention snap { SW.snRefused = 1 } `shouldBe` True
+    it "flags an outbox that cannot be written" $
+      Tui.syncNeedsAttention snap { SW.snDiskError = Just "x" } `shouldBe` True
+
+  describe "applySync" $ do
+    let t0 = UTCTime (fromGregorian 2026 11 30) (secondsToDiffTime 43200)
+        snap = SW.emptySnapshot { SW.snQueued = 30, SW.snResumeAt = Just (addUTCTime 40 t0) }
+        st = stateWith M.empty M.empty
+    it "keeps the latest delivery state" $
+      Tui.stSync (Tui.applySync (snap, M.empty) st) `shouldBe` snap
+    it "keeps the confirmed reviews' lines" $
+      Tui.stSyncLines (Tui.applySync (snap, M.fromList [(aid 1, "日  correct → Guru")]) st)
+        `shouldBe` M.fromList [(aid 1, "日  correct → Guru")]
+    it "passes a rate-limit hold on to the submission banner" $
+      Tui.submitProgressText t0
+        <$> Tui.stSubmitProgress
+              (Tui.applySync (snap, M.empty) st { Tui.stSubmitProgress = Just (Tui.startSubmitProgress 80) })
+        `shouldBe` Just "Submitting to WaniKani… 0/80 · rate limit, resuming in 40s"
+    it "leaves the banner alone when no submission is showing" $
+      Tui.stSubmitProgress (Tui.applySync (snap, M.empty) st) `shouldBe` Nothing
 
   -- Validation for adding a meaning synonym: catch the common mistakes
   -- client-side before any network call, and return the complete new list

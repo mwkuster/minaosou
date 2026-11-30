@@ -8,6 +8,7 @@ module Util
   , median
   , shortErr
   , isRateLimit
+  , httpStatus
   , trySync
   , displayWidth
   , wrapTextWidth
@@ -123,6 +124,14 @@ isRateLimit :: SomeException -> Bool
 isRateLimit e = case httpContent e of
   Just (HC.StatusCodeException resp _) -> statusCode (HC.responseStatus resp) == 429
   _                                    -> False
+
+-- | The HTTP status WaniKani answered with, when the exception is a refused
+-- request at all. 'Nothing' covers everything that never got a status back:
+-- a dropped connection, a timeout, a malformed body.
+httpStatus :: SomeException -> Maybe Int
+httpStatus e = case httpContent e of
+  Just (HC.StatusCodeException resp _) -> Just (statusCode (HC.responseStatus resp))
+  _                                    -> Nothing
 
 httpContent :: SomeException -> Maybe HC.HttpExceptionContent
 httpContent e

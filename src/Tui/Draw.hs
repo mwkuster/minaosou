@@ -6,6 +6,7 @@ module Tui.Draw
   ) where
 
 import qualified Api
+import qualified SubmitWorker as SW
 import Tui.State
 import Util (strPadLeft, strPadRight, wrapTextWidth)
 
@@ -62,11 +63,29 @@ drawUi st =
 -- | Elapsed session time, in the top-right corner above the panes. Drawn as
 -- part of the layout rather than as an overlaying layer: a layer positioned
 -- over the corner covers the box border underneath it.
+--
+-- The left of the same row carries the delivery status of the reviews (see
+-- 'syncStatusText'), which has to be visible from every screen: it is where
+-- a session that has lost its connection says so.
 drawSessionTimer :: AppState -> Widget Name
 drawSessionTimer st =
-  padLeft Max $
-    withAttr (attrName "timer") $
-      str (elapsedLabel st)
+  hBox
+    [ drawSyncStatus st
+    , padLeft Max $
+        withAttr (attrName "timer") $
+          str timer
+    ]
+  where
+    timer = elapsedLabel st
+
+drawSyncStatus :: AppState -> Widget Name
+drawSyncStatus st =
+  case syncStatusText (stClock st) (stSync st) of
+    Nothing   -> emptyWidget
+    Just line ->
+      withAttr (attrName (if syncNeedsAttention (stSync st) then "warn" else "timer")) $
+        -- Never wide enough to push the timer off the row.
+        txt (T.take (sessionWidth - 12) line)
 
 drawQueue :: AppState -> Widget Name
 drawQueue st =
@@ -103,7 +122,7 @@ drawMain st
                     ConfirmSubmit -> [padTop (Pad 1) (drawConfirmSubmit st)]
                     _             -> []
                 detailWidgets =
-                  case stSubmitDetails st of
+                  case shownDetails st of
                     [] -> []
                     ds -> padTop (Pad 1) (withAttr (attrName "hint")
                             (str (if stPracticeOnly st then "--- practice recorded ---" else "--- submitted ---")))
@@ -112,8 +131,19 @@ drawMain st
                   case (stMode st, stSubmitProgress st, stBanner st) of
                     (Submitting, Just p, _) ->
                       [padTop (Pad 1) (txt (submitProgressText (stClock st) p))]
-                    (_, _, Just msg) -> [padTop (Pad 1) (txt msg)]
+                    (_, _, Just msg) -> [padTop (Pad 1) (wideTxtWrap msg)]
                     _                -> []
+                -- Why reviews are not getting through, in full: the status
+                -- row at the top only has room to say that they are not.
+                syncWidgets =
+                  [ padTop (Pad 1) (withAttr (attrName "warn") (wideTxtWrap (T.pack why)))
+                  | SW.snQueued (stSync st) > 0
+                  , Just why <- [case SW.snLink (stSync st) of
+                                   SW.Offline _ e -> Just ("Not getting through to WaniKani: " <> e)
+                                   SW.Halted e    -> Just ("WaniKani refused the request: " <> e)
+                                   SW.Online      -> Nothing]
+                  ]
+                unsent = SW.snQueued (stSync st) + SW.snRefused (stSync st) > 0
                 errorWidgets =
                   case stError st of
                     Just msg -> [padTop (Pad 1) (withAttr (attrName "bad") (wideTxtWrap msg))]
@@ -128,9 +158,10 @@ drawMain st
                     ConfirmSubmit ->
                       hintBox ["y/Enter=confirm", "n/Esc=cancel"]
                     Submitting ->
-                      hintBox ["please wait…"]
+                      hintBox ["please wait…", "Esc=quit (unsent reviews are saved and sent next run)"]
                     _ | Just _ <- stBanner st ->
                           hintBox $ ["Esc=quit", "Ctrl-u=user", "Ctrl-v=reviews"] ++
+                            [ "Ctrl-s=retry sending now" | unsent ] ++
                             [ "Ctrl-n=next batch" | stHasMore st ] ++
                             [ "↑↓/j/k=scroll" | not (null (stSubmitDetails st)) ]
                     _ -> hintBox $
@@ -153,6 +184,7 @@ drawMain st
                 ++ confirmWidgets
                 ++ detailWidgets
                 ++ bannerWidgets
+                ++ syncWidgets
                 ++ errorWidgets
                 ++ noticeWidgets
                 ++ [ padTop (Pad 1) hintLine ]

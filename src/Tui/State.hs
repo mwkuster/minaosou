@@ -15,6 +15,8 @@ module Tui.State
   , Progress(..)
   , AppState(..)
   , StudyConfig(..)
+  , SyncHooks(..)
+  , noSync
 
     -- Session logic
   , currentQuestion
@@ -35,6 +37,12 @@ module Tui.State
   , markOk
   , incWrong
   , mkSubmissions
+  , itemComplete
+  , completedUnsent
+  , shownDetails
+  , applySync
+  , syncStatusText
+  , syncNeedsAttention
   , sessionWrongCounts
   , recordableWrongCounts
   , initProgress
@@ -86,6 +94,7 @@ module Tui.State
 
 import qualified Api
 import qualified Romaji
+import qualified SubmitWorker as SW
 
 import Brick.BChan (BChan)
 import qualified Brick.Widgets.List as L
@@ -122,7 +131,13 @@ data Submission = Submission
 data SubmitResult = SubmitResult
   { srMessage :: String
   , srHasMore :: Bool
-  , srDetails :: [String]   -- per-submission lines for TUI display
+  , srDetails :: [(Api.AssignmentId, String)]
+    -- ^ One line per submission for the Done screen, keyed so a review that
+    -- only gets through later can replace its "not sent yet" line.
+  , srPending :: Int
+    -- ^ Reviews handed over but not confirmed by WaniKani when this result
+    -- was put together. They are saved and being retried; once they are
+    -- through, the TUI asks for the result again.
   } deriving (Show)
 
 -- | Something that happened in a submission running in the background,
@@ -154,7 +169,27 @@ data StudyConfig = StudyConfig
   , scAudioPlayer   :: Maybe String
   , scAudioAutoplay :: Bool
   , scPracticeOnly  :: Bool
+  , scSubmitAsYouGo :: Bool
+    -- ^ Hand each review to WaniKani as soon as its item is completed,
+    -- instead of all of them at the end of the batch.
   } deriving (Show, Eq)
+
+-- | The TUI's connection to the background review delivery ('SubmitWorker'),
+-- as plain functions so the TUI does not need to know there is a worker.
+data SyncHooks = SyncHooks
+  { shEnqueue  :: Submission -> IO ()
+    -- ^ An item was just completed (@submit_as_you_go@ only).
+  , shRetryNow :: IO ()
+    -- ^ The user asked for unsent reviews to be tried again now.
+  , shPoll     :: IO (SW.Snapshot, M.Map Api.AssignmentId String)
+    -- ^ How delivery stands right now, and the Done-screen line of each of
+    -- this batch's reviews that WaniKani has confirmed. Asked once a second
+    -- and after anything the TUI itself hands over.
+  }
+
+-- | For a session nothing is delivered from (leech practice).
+noSync :: SyncHooks
+noSync = SyncHooks (const (pure ())) (pure ()) (pure (SW.emptySnapshot, M.empty))
 
 data Progress = Progress
   { pMeaningOk     :: Bool
@@ -214,7 +249,7 @@ data AppState = AppState
   , stHasMore      :: Bool
   , stWantsMore    :: Bool
   , stAudioPlayer   :: Maybe String                    -- command to play audio (e.g. "mpv --really-quiet")
-  , stSubmitDetails :: [String]                        -- per-submission lines shown after submit
+  , stSubmitDetails :: [(Api.AssignmentId, String)]    -- per-submission lines shown after submit
   , stOverlay       :: Overlay                         -- active info overlay
   , stAllSubjects   :: M.Map Api.SubjectId Api.Subject -- full subject map incl. components
   , stUser          :: Api.User
@@ -245,6 +280,18 @@ data AppState = AppState
     -- or not every individual review reached WaniKani -- failures are
     -- persisted for retry). Gates 'recordableWrongCounts' so an abandoned
     -- session doesn't write leech counts for reviews nobody recorded.
+  , stSubmitAsYouGo :: Bool                            -- config: send each review as its item completes
+  , stEnqueued      :: S.Set Api.SubjectId
+    -- ^ Subjects whose review has been handed over for delivery. From then
+    -- on it is as good as recorded -- it is on disk and will be sent, this
+    -- run or the next -- whatever happens to the rest of the session.
+  , stSync          :: SW.Snapshot                     -- latest state of the background delivery
+  , stSyncLines     :: M.Map Api.AssignmentId String
+    -- ^ Done-screen lines of reviews WaniKani has confirmed. Kept apart from
+    -- 'stSubmitDetails' because a review can get through after the submit
+    -- result that lists it as still waiting.
+  , stSubmitPartial :: Bool
+    -- ^ The last submit result left reviews unconfirmed ('srPending').
   }
 
 --------------------------------------------------------------------------------
@@ -393,6 +440,28 @@ mkSubmissions st =
   , let asgId = Api.asId asg
   ]
 
+-- | Both of an item's questions (or its only one) have been answered
+-- correctly. Nothing about it can change after this: an override or an added
+-- synonym happens on the wrong-answer screen, before the item is complete.
+itemComplete :: Progress -> Bool
+itemComplete p = pMeaningOk p && (not (pReadingNeeded p) || pReadingOk p)
+
+-- | The reviews that are ready to go and have not been handed over yet.
+completedUnsent :: AppState -> [(Api.SubjectId, Submission)]
+completedUnsent st =
+  [ (sid, Submission (Api.asId asg) (pMeaningWrong p) (pReadingWrong p))
+  | (sid, p) <- M.toList (stProgress st)
+  , itemComplete p
+  , not (sid `S.member` stEnqueued st)
+  , Just asg <- [M.lookup sid (stSubjToAsg st)]
+  ]
+
+-- | The per-review lines of the Done screen: the submit result's, each
+-- replaced by WaniKani's confirmation once there is one.
+shownDetails :: AppState -> [String]
+shownDetails st =
+  [ M.findWithDefault line aid (stSyncLines st) | (aid, line) <- stSubmitDetails st ]
+
 -- | Whether an item was missed at least once this session, on either of its
 -- questions. An overridden answer is not a miss (that is what the override
 -- means), so an overridden item still counts as clean -- which is also what
@@ -424,8 +493,14 @@ sessionWrongCounts st =
 -- recorded as such (e.g. so a clean practice round graduates its subjects).
 recordableWrongCounts :: AppState -> Maybe [(Api.SubjectId, Int, Int)]
 recordableWrongCounts st
-  | stSubmitAttempted st = Just (sessionWrongCounts st)
-  | otherwise            = Nothing
+  | stSubmitAttempted st     = Just (sessionWrongCounts st)
+  -- Abandoned part-way, but some reviews had already been handed over: those
+  -- will be recorded, so those items do not come back, and their misses
+  -- would otherwise be counted nowhere.
+  | not (S.null handedOver)  = Just [ c | c@(sid, _, _) <- sessionWrongCounts st
+                                        , sid `S.member` handedOver ]
+  | otherwise                = Nothing
+  where handedOver = stEnqueued st
 
 --------------------------------------------------------------------------------
 -- Setup helpers
@@ -817,6 +892,65 @@ submitProgressText now p =
       t <- spResumeAt p
       let secs = ceiling (nominalDiffTimeToSeconds (diffUTCTime t now)) :: Int
       if secs > 0 then Just secs else Nothing
+
+-- | Take in the background delivery's new state. A rate-limit hold is passed
+-- on to the submission banner, if one is showing, so its countdown covers
+-- the reviews the worker is sending for it.
+applySync :: (SW.Snapshot, M.Map Api.AssignmentId String) -> AppState -> AppState
+applySync (snap, confirmed) st = st
+  { stSync = snap
+  , stSyncLines = confirmed
+  , stSubmitProgress = case SW.snResumeAt snap of
+      Just t  -> applySubmitStep (RateLimited t) <$> stSubmitProgress st
+      Nothing -> stSubmitProgress st
+  }
+
+-- | Whether the background delivery needs the user to know something: a
+-- review is not getting through, or could not be saved.
+syncNeedsAttention :: SW.Snapshot -> Bool
+syncNeedsAttention s =
+  SW.snRefused s > 0
+  || SW.snDiskError s /= Nothing
+  || (SW.snQueued s > 0 && SW.snLink s /= SW.Online)
+
+-- | The one-line delivery status, e.g. @↑ 12 sent · 2 waiting · WaniKani
+-- unreachable, retry in 20s · Ctrl-s=retry now@. 'Nothing' when there is
+-- nothing to say: no review has been handed over yet.
+syncStatusText :: UTCTime -> SW.Snapshot -> Maybe Text
+syncStatusText now s
+  | null parts = Nothing
+  | otherwise  = Just (T.pack ("↑ " <> intercalate " · " parts))
+  where
+    parts  = sent ++ waiting ++ refused ++ disk
+    queued = SW.snQueued s
+    sent   = [ show (SW.snSent s) <> " sent" | SW.snSent s > 0 ]
+    waiting
+      | queued <= 0 = []
+      | otherwise = case SW.snLink s of
+          SW.Online ->
+            (show queued <> " sending")
+              : [ "rate limit, resuming in " <> show secs <> "s"
+                | Just secs <- [SW.snResumeAt s >>= secsUntil] ]
+          SW.Offline t _ ->
+            [ show queued <> " waiting"
+            , "WaniKani unreachable, " <> maybe "retrying" (\secs -> "retry in " <> show secs <> "s") (secsUntil t)
+            , "Ctrl-s=retry now"
+            ]
+          SW.Halted e ->
+            [ show queued <> " waiting"
+            , "sending stopped: " <> clip 40 e
+            , "Ctrl-s=retry"
+            ]
+    refused = [ show (SW.snRefused s) <> " refused by WaniKani (kept for next run)"
+              | SW.snRefused s > 0 ]
+    disk    = [ "⚠ unsent reviews could not be saved: " <> clip 40 e
+              | Just e <- [SW.snDiskError s] ]
+    secsUntil t =
+      let secs = ceiling (nominalDiffTimeToSeconds (diffUTCTime t now)) :: Int
+      in if secs > 0 then Just secs else Nothing
+    clip n str
+      | length str > n = take (n - 1) str <> "…"
+      | otherwise      = str
 
 -- | Charge the time since the last sample to the item that was on screen
 -- while it passed, and move the sample point to @now@. 'Nothing' (no current

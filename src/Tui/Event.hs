@@ -17,10 +17,13 @@ import qualified Graphics.Vty as V
 
 import Control.Concurrent (forkIO)
 import Control.Exception (SomeException, try)
-import Control.Monad (void)
+import Control.Monad (unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Time (UTCTime, getCurrentTime)
+import qualified Data.Map.Strict as M
+import qualified Data.Set as S
 import qualified Data.Text as T
+import qualified SubmitWorker as SW
 import System.Process (spawnProcess)
 import System.Random (randomRIO)
 
@@ -29,13 +32,18 @@ import System.Random (randomRIO)
 type SynonymSubmit =
   Api.SubjectId -> Maybe Api.StudyMaterialId -> [T.Text] -> IO Api.StudyMaterial
 
+-- | How the event layer submits a batch: given somewhere to report progress
+-- and the reviews, it comes back with what to show on the Done screen.
+type BatchSubmit = (SubmitStep -> IO ()) -> [Submission] -> IO SubmitResult
+
 handleEvent
-  :: IO (UTCTime, Api.Summary)
-  -> ((SubmitStep -> IO ()) -> [Submission] -> IO SubmitResult)
+  :: SyncHooks
+  -> IO (UTCTime, Api.Summary)
+  -> BatchSubmit
   -> SynonymSubmit
   -> BrickEvent Name AppEvent
   -> EventM Name AppState ()
-handleEvent _ _ _ (AppEvent (SubmitDone result)) =
+handleEvent hooks _ submitFn _ (AppEvent (SubmitDone result)) = do
   modify $ \st -> case result of
     Right r -> st
       { stMode          = Finished
@@ -45,6 +53,7 @@ handleEvent _ _ _ (AppEvent (SubmitDone result)) =
       , stSubmitDetails = srDetails r
       , stSubmitProgress = Nothing
       , stSubmitAttempted = True
+      , stSubmitPartial = srPending r > 0
       }
     -- Even a wholesale failure counts as attempted: the answers are either
     -- recorded or queued in pending_reviews.json for the next run, so their
@@ -55,13 +64,24 @@ handleEvent _ _ _ (AppEvent (SubmitDone result)) =
       , stError = Just (T.pack ("submit failed: " <> shortErr e))
       , stSubmitProgress = Nothing
       , stSubmitAttempted = True
+      , stSubmitPartial = False
       }
-handleEvent _ _ _ (AppEvent (SynonymDone result)) = handleSynonymDone result
-handleEvent _ _ _ (AppEvent (SubmitStepped step)) =
+  pollSync hooks
+  resubmitOnceThrough submitFn
+-- A synonym that was accepted counts the question correct, which can
+-- complete its item just as an answer can.
+handleEvent hooks _ submitFn _ (AppEvent (SynonymDone result)) =
+  handleSynonymDone result >> handOverCompleted hooks submitFn
+handleEvent _ _ _ _ (AppEvent (SubmitStepped step)) =
   modify $ \st -> st { stSubmitProgress = applySubmitStep step <$> stSubmitProgress st }
-handleEvent _ _ _ (AppEvent (Tick now)) =
+-- The clock tick doubles as the moment to look at how the background
+-- delivery is doing: often enough for a status line, and it keeps the worker
+-- from ever having to reach into the UI.
+handleEvent hooks _ submitFn _ (AppEvent (Tick now)) = do
   modify $ \st -> st { stClock = now }
-handleEvent refreshFn submitFn submitSynonymFn (VtyEvent ev) = do
+  pollSync hooks
+  resubmitOnceThrough submitFn
+handleEvent hooks refreshFn submitFn submitSynonymFn (VtyEvent ev) = do
   st <- get
   -- Whatever was on screen while the user was thinking gets charged the time
   -- this event ends, so it has to be read before the handler runs.
@@ -70,16 +90,85 @@ handleEvent refreshFn submitFn submitSynonymFn (VtyEvent ev) = do
     then handleOverlay ev
     else do
       case stMode st of
-        WrongAnswer _ _     -> handleWrongAnswer refreshFn ev
+        WrongAnswer _ _     -> handleWrongAnswer hooks refreshFn ev
         ConfirmSubmit       -> handleConfirm submitFn ev
-        Submitting          -> pure ()                       -- swallow all input
+        Submitting          -> handleSubmitting ev
         SynonymEntry _ _    -> handleSynonymEntry submitSynonymFn ev
         SynonymSubmitting _ -> pure ()                       -- swallow input in flight
-        Finished            -> handleFinished refreshFn ev
-        _                   -> handleNormal refreshFn ev
+        Finished            -> handleFinished hooks refreshFn submitFn ev
+        _                   -> handleNormal hooks refreshFn ev
       autoplayIfNeeded
   accountTime onScreen
-handleEvent _ _ _ _ = pure ()
+  handOverCompleted hooks submitFn
+handleEvent _ _ _ _ _ = pure ()
+
+-- | Read the background delivery's current state into the session.
+pollSync :: SyncHooks -> EventM Name AppState ()
+pollSync hooks = liftIO (shPoll hooks) >>= modify . applySync
+
+-- | The submit result on screen was put together while reviews were still
+-- waiting to get through. Once they have, ask for it again: this time it can
+-- report every review and say whether there is a next batch.
+--
+-- Checked on every look at the delivery state and when a result arrives,
+-- because the last review can get through on either side of the result that
+-- still lists it as waiting.
+resubmitOnceThrough :: BatchSubmit -> EventM Name AppState ()
+resubmitOnceThrough submitFn = do
+  st <- get
+  when (stSubmitPartial st && stMode st == Finished && SW.snQueued (stSync st) == 0) $
+    startSubmit submitFn
+
+-- | @submit_as_you_go@: hand every item that has just been completed to the
+-- background delivery, and once the last one is in, submit the batch without
+-- waiting to be asked -- there is nothing left to confirm, since the reviews
+-- are already on their way.
+--
+-- Runs after every event that can advance the queue rather than inside the
+-- handlers that do, so a new way of completing an item cannot forget it.
+handOverCompleted :: SyncHooks -> BatchSubmit -> EventM Name AppState ()
+handOverCompleted hooks submitFn = do
+  st <- get
+  when (stSubmitAsYouGo st) $ do
+    let ready = completedUnsent st
+    unless (null ready) $ do
+      liftIO (mapM_ (shEnqueue hooks . snd) ready)
+      put st { stEnqueued = foldr (S.insert . fst) (stEnqueued st) ready }
+      pollSync hooks
+    when (stMode st == Finished && null (stQueue st) && not (stSubmitAttempted st)) $
+      startSubmit submitFn
+
+-- | Kick off the batch submission in the background and show its progress.
+startSubmit :: BatchSubmit -> EventM Name AppState ()
+startSubmit submitFn = do
+  st <- get
+  let chan = stSubmitChan st
+      subs = mkSubmissions st
+  put st
+    { stMode   = Submitting
+    , stBanner = Just "Submitting to WaniKani…"
+    , stError  = Nothing
+    , stSubmitProgress = Just (startSubmitProgress (length subs))
+    , stSubmitPartial  = False
+    -- From here every review of the batch is handed over, so quitting
+    -- while they are still going out leaves none of them unaccounted for.
+    , stEnqueued = if stPracticeOnly st
+                     then stEnqueued st
+                     else S.fromList (M.keys (stProgress st))
+    }
+  void $ liftIO $ forkIO $ do
+    r <- try (submitFn (writeBChan chan . SubmitStepped) subs)
+    writeBChan chan (SubmitDone r)
+
+-- | While a submission is in flight the only thing to do is leave. That is
+-- safe at any point: every review is in the outbox file before it is sent,
+-- so whatever has not gone out yet is sent by the next run.
+handleSubmitting :: V.Event -> EventM Name AppState ()
+handleSubmitting ev =
+  case ev of
+    V.EvKey (V.KChar 'q') [V.MCtrl] -> halt
+    V.EvKey V.KEsc []               -> halt
+    _                               -> pure ()
 
 -- | Close out the interval that just ended: charge it to the item that was on
 -- screen for it, and stop the session timer if that event emptied the queue.
@@ -155,8 +244,11 @@ handleOverlay ev =
 -- review schedule, and scroll the current-question viewport. 'Nothing' means
 -- the event isn't one of these, so the caller falls through to its
 -- mode-specific handling (answer submission vs. requeue-as-wrong, etc).
-handleSharedCtrlKeys :: IO (UTCTime, Api.Summary) -> V.Event -> Maybe (EventM Name AppState ())
-handleSharedCtrlKeys refreshFn ev = case ev of
+handleSharedCtrlKeys :: SyncHooks -> IO (UTCTime, Api.Summary) -> V.Event -> Maybe (EventM Name AppState ())
+handleSharedCtrlKeys hooks refreshFn ev = case ev of
+  -- Unsent reviews are retried on a timer; this is for not waiting for it.
+  V.EvKey (V.KChar 's') [V.MCtrl] -> Just $ liftIO (shRetryNow hooks) >> pollSync hooks
+
   V.EvKey (V.KChar 'o') [V.MCtrl] -> Just $ do
     st <- get
     case currentQuestion st of
@@ -188,9 +280,9 @@ handleSharedCtrlKeys refreshFn ev = case ev of
   where
     resetMainScroll = vScrollToBeginning (viewportScroll MainViewport)
 
-handleWrongAnswer :: IO (UTCTime, Api.Summary) -> V.Event -> EventM Name AppState ()
-handleWrongAnswer refreshFn ev =
-  case handleSharedCtrlKeys refreshFn ev of
+handleWrongAnswer :: SyncHooks -> IO (UTCTime, Api.Summary) -> V.Event -> EventM Name AppState ()
+handleWrongAnswer hooks refreshFn ev =
+  case handleSharedCtrlKeys hooks refreshFn ev of
     Just action -> action
     Nothing -> case ev of
       -- Add a meaning synonym to WaniKani (meaning questions only -- WaniKani
@@ -287,11 +379,11 @@ handleSynonymDone (Left e) = do
          , stError = Just (T.pack ("synonym add failed: " <> shortErr e))
          }
 
-handleConfirm :: ((SubmitStep -> IO ()) -> [Submission] -> IO SubmitResult) -> V.Event -> EventM Name AppState ()
+handleConfirm :: BatchSubmit -> V.Event -> EventM Name AppState ()
 handleConfirm submitFn ev =
   case ev of
-    V.EvKey (V.KChar 'y') [] -> doSubmit
-    V.EvKey V.KEnter []      -> doSubmit
+    V.EvKey (V.KChar 'y') [] -> startSubmit submitFn
+    V.EvKey V.KEnter []      -> startSubmit submitFn
     V.EvKey (V.KChar 'n') [] -> do
       st <- get
       put st { stMode = Finished }
@@ -301,23 +393,9 @@ handleConfirm submitFn ev =
       put st { stMode = Finished }
 
     _ -> pure ()
-  where
-    doSubmit = do
-      st <- get
-      let chan = stSubmitChan st
-          subs = mkSubmissions st
-      put st
-        { stMode   = Submitting
-        , stBanner = Just "Submitting to WaniKani…"
-        , stError  = Nothing
-        , stSubmitProgress = Just (startSubmitProgress (length subs))
-        }
-      void $ liftIO $ forkIO $ do
-        r <- try (submitFn (writeBChan chan . SubmitStepped) subs)
-        writeBChan chan (SubmitDone r)
 
-handleFinished :: IO (UTCTime, Api.Summary) -> V.Event -> EventM Name AppState ()
-handleFinished refreshFn ev =
+handleFinished :: SyncHooks -> IO (UTCTime, Api.Summary) -> BatchSubmit -> V.Event -> EventM Name AppState ()
+handleFinished hooks refreshFn submitFn ev =
   case ev of
     V.EvKey (V.KChar 'q') [V.MCtrl] -> halt
     V.EvKey V.KEsc []               -> halt
@@ -327,8 +405,14 @@ handleFinished refreshFn ev =
     V.EvKey (V.KChar 's') [V.MCtrl] -> do
       st <- get
       case stBanner st of
-        Nothing -> put st { stMode = ConfirmSubmit }
-        Just _  -> pure ()
+        -- Submitted already: what is left to ask for is another try at
+        -- whatever has not got through.
+        Just _  -> liftIO (shRetryNow hooks) >> pollSync hooks
+        Nothing
+          -- Nothing to confirm when the reviews went out as they were
+          -- answered; this is only reached if that submission fell over.
+          | stSubmitAsYouGo st -> startSubmit submitFn
+          | otherwise          -> put st { stMode = ConfirmSubmit }
     V.EvKey (V.KChar 'n') [V.MCtrl] -> do
       st <- get
       if stHasMore st
@@ -340,9 +424,9 @@ handleFinished refreshFn ev =
     V.EvKey (V.KChar 'j') [] -> vScrollBy (viewportScroll DoneViewport) 1
     _                               -> pure ()
 
-handleNormal :: IO (UTCTime, Api.Summary) -> V.Event -> EventM Name AppState ()
-handleNormal refreshFn ev =
-  case handleSharedCtrlKeys refreshFn ev of
+handleNormal :: SyncHooks -> IO (UTCTime, Api.Summary) -> V.Event -> EventM Name AppState ()
+handleNormal hooks refreshFn ev =
+  case handleSharedCtrlKeys hooks refreshFn ev of
     Just action -> action
     Nothing -> case ev of
       V.EvKey (V.KChar 'q') [V.MCtrl] ->

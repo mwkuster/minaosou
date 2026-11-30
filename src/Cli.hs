@@ -14,6 +14,7 @@ import Paths_minaosou (version)
 data StudyOpts = StudyOpts
   { studyBatchSize    :: Maybe Int
   , studyRequeueAfter :: Maybe Int
+  , studySubmitAsYouGo :: Bool
   } deriving (Show, Eq)
 
 newtype LeechesOpts = LeechesOpts
@@ -108,7 +109,7 @@ commandParser =
     <> command "init"
          (info (pure Init)   (progDesc "Create or overwrite ~/.config/minaosou/config interactively"))
     )
-  <|> pure (Study (StudyOpts Nothing Nothing))
+  <|> pure (Study (StudyOpts Nothing Nothing False))
 
 studyParser :: Parser Command
 studyParser =
@@ -116,6 +117,11 @@ studyParser =
     StudyOpts
       <$> optional batchSizeOption
       <*> optional requeueAfterOption
+      <*> switch
+            ( long "submit-as-you-go"
+           <> help "Send each review to WaniKani as soon as its item is completed, \
+                   \instead of all of them at the end of the batch \
+                   \(same as submit_as_you_go=true in the config)" )
 
 forecastParser :: Parser Command
 forecastParser =

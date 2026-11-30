@@ -42,6 +42,7 @@ data MinaosouConfig = MinaosouConfig
   , cfgRequeueAfter :: Maybe Int
   , cfgAudioPlayer :: Maybe String
   , cfgAudioAutoplay :: Maybe Bool
+  , cfgSubmitAsYouGo :: Maybe Bool
   } deriving (Show, Eq)
 
 -- Loads ~/.config/minaosou/config (via XDG)
@@ -68,6 +69,7 @@ parseConfig s =
     , cfgRequeueAfter = lookupInt "requeue_after" ls
     , cfgAudioPlayer  = lookupKey "audio_player" ls
     , cfgAudioAutoplay = lookupBool "audio_autoplay" ls
+    , cfgSubmitAsYouGo = lookupBool "submit_as_you_go" ls
     }
   where ls = lines s
 
@@ -121,15 +123,19 @@ writeConfigInteractive dir path existing = do
   audioPlay  <- prompt "Audio player command (leave empty to disable)" (cfgAudioPlayer existing)
   autoplay   <- prompt "Auto-play reading audio on first appearance of a vocab reading question? [y/N]"
                   (Just (if cfgAudioAutoplay existing == Just True then "y" else "n"))
+  asYouGo    <- prompt "Send each review to WaniKani as soon as its item is completed, instead of at the end of the batch? [y/N]"
+                  (Just (if cfgSubmitAsYouGo existing == Just True then "y" else "n"))
 
   let lineFor key val = key <> "=" <> val
-      autoplayOn = map toLower autoplay `elem` ["y", "yes"]
+      yes answer = map toLower answer `elem` ["y", "yes"]
+      autoplayOn = yes autoplay
       content = unlines $ concat
         [ [lineFor "token"        token]
         , [lineFor "batch_size"    batchSize  | not (null batchSize)]
         , [lineFor "requeue_after" requeueAft | not (null requeueAft)]
         , [lineFor "audio_player"  audioPlay  | not (null audioPlay)]
         , [lineFor "audio_autoplay" "true"    | autoplayOn]
+        , [lineFor "submit_as_you_go" "true"  | yes asYouGo]
         ]
 
   createDirectoryIfMissing True dir

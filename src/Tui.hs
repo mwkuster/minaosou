@@ -36,8 +36,9 @@ runStudyTui
   -> IO (UTCTime, Api.Summary)
   -> ((SubmitStep -> IO ()) -> [Submission] -> IO SubmitResult)
   -> (Api.SubjectId -> Maybe Api.StudyMaterialId -> [T.Text] -> IO Api.StudyMaterial)
+  -> SyncHooks
   -> IO (Bool, Maybe [(Api.SubjectId, Int, Int)])
-runStudyTui cfg user summary now tz allSubjects subjToAsg priorWrong subjects refreshFn submitFn submitSynonymFn = do
+runStudyTui cfg user summary now tz allSubjects subjToAsg priorWrong subjects refreshFn submitFn submitSynonymFn hooks = do
   let queue0 = concatMap mkQuestions subjects
       prog0  = M.fromList [ (Api.subjId s, initProgress s) | s <- subjects ]
 
@@ -46,6 +47,8 @@ runStudyTui cfg user summary now tz allSubjects subjToAsg priorWrong subjects re
   -- The timer runs off the wall clock at TUI start, not the 'now' the caller
   -- fetched alongside the summary (which may be several API calls old).
   start <- getCurrentTime
+  -- Reviews left over from an earlier run may already be on their way.
+  (initialSync, initialLines) <- shPoll hooks
 
   let st0 = AppState
         { stQueue        = queue
@@ -84,13 +87,18 @@ runStudyTui cfg user summary now tz allSubjects subjToAsg priorWrong subjects re
         , stPracticeOnly  = scPracticeOnly cfg
         , stSubmitProgress = Nothing
         , stSubmitAttempted = False
+        , stSubmitAsYouGo = scSubmitAsYouGo cfg && not (scPracticeOnly cfg)
+        , stEnqueued      = S.empty
+        , stSync          = initialSync
+        , stSyncLines     = initialLines
+        , stSubmitPartial = False
         }
 
   let buildVty = VCP.mkVty V.defaultConfig
   initialVty <- buildVty
   finalState <-
     withTicker chan $
-      customMain initialVty buildVty (Just chan) (app refreshFn submitFn submitSynonymFn) st0
+      customMain initialVty buildVty (Just chan) (app hooks refreshFn submitFn submitSynonymFn) st0
   pure (stWantsMore finalState, recordableWrongCounts finalState)
 
 -- | Run an action with a background thread feeding the session timer a 'Tick'
@@ -105,14 +113,15 @@ withTicker chan =
       writeBChan chan . Tick =<< getCurrentTime
 
 app
-  :: IO (UTCTime, Api.Summary)
+  :: SyncHooks
+  -> IO (UTCTime, Api.Summary)
   -> ((SubmitStep -> IO ()) -> [Submission] -> IO SubmitResult)
   -> (Api.SubjectId -> Maybe Api.StudyMaterialId -> [T.Text] -> IO Api.StudyMaterial)
   -> App AppState AppEvent Name
-app refreshFn submitFn submitSynonymFn = App
+app hooks refreshFn submitFn submitSynonymFn = App
   { appDraw         = drawUi
   , appChooseCursor = neverShowCursor
-  , appHandleEvent  = handleEvent refreshFn submitFn submitSynonymFn
+  , appHandleEvent  = handleEvent hooks refreshFn submitFn submitSynonymFn
   , appStartEvent   = autoplayIfNeeded
   , appAttrMap      = const theMap
   }

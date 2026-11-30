@@ -1,5 +1,13 @@
 # Revision history for minaosou
 
+## Unreleased
+
+* **Reviews can be sent as you answer them.** With `submit_as_you_go=true` in the config (or `minaosou study --submit-as-you-go` for one run), each review goes to WaniKani the moment its item is completed, and the Done screen comes up with the results already in. Quitting part-way then keeps the items you finished instead of discarding the batch, and a large batch no longer stops at the end to wait out WaniKani's rate limit. Off by default: without it, nothing is sent until you press `Ctrl-s`, as before.
+* **An answered review is saved before it is sent.** Every review is now written to the outbox file (`pending_reviews.json`) first and removed only once WaniKani has confirmed it, in both modes. Previously a review was saved only after sending it had failed, so a crash or a closed terminal in the middle of a submission could lose it. The file is also synced to disk, and a failure to write it is shown rather than ignored.
+* **A lost connection no longer ends the sending.** Unsent reviews are retried in the background -- after 2s, 4s, 8s, up to once a minute -- while you carry on, and `Ctrl-s` retries at once. The top-left corner shows what has been sent and what is waiting (`↑ 12 sent · 3 waiting · WaniKani unreachable, retry in 20s`). Reviews left over from an earlier run are now sent in the background while the session starts, instead of holding it up.
+* **You can quit while a submission is in flight.** The Done screen used to ignore every key until submitting had finished, which on a hanging connection could be minutes. `Esc` now quits; whatever had not gone out is in the outbox and is sent next run.
+* A review WaniKani rejects because of its timestamp is sent again without one, instead of failing until the next run.
+
 ## 1.2.5 -- 2026-11-20
 
 * **Loanword readings can be typed in romaji.** Readings with the small-vowel kana of katakana-style words had no romaji spelling, and the unmatched letter was silently dropped: `efferutou` came out as えっえるとう instead of えっふぇるとう, so the right answer was marked wrong. Romaji input now covers `fa`/`fi`/`fe`/`fo`/`fyu`, `she`/`che`/`je`, `thi`/`dhi` (てぃ/でぃ), `twu`/`dwu` (とぅ/どぅ), `wi`/`we` and the `v` row (ゔ), spelled the way WaniKani's own input spells them. `ti` and `tu` give ち and つ, as `di` and `du` already gave ぢ and づ.
