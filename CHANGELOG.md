@@ -1,6 +1,6 @@
 # Revision history for minaosou
 
-## Unreleased
+## 1.3.0 -- 2026-12-02
 
 * **Reviews can be sent as you answer them.** With `submit_as_you_go=true` in the config (or `minaosou study --submit-as-you-go` for one run), each review goes to WaniKani the moment its item is completed, and the Done screen comes up with the results already in. Quitting part-way then keeps the items you finished instead of discarding the batch, and a large batch no longer stops at the end to wait out WaniKani's rate limit. Off by default: without it, nothing is sent until you press `Ctrl-s`, as before.
 * **An answered review is saved before it is sent.** Every review is now written to the outbox file (`pending_reviews.json`) first and removed only once WaniKani has confirmed it, in both modes. Previously a review was saved only after sending it had failed, so a crash or a closed terminal in the middle of a submission could lose it. The file is also synced to disk, and a failure to write it is shown rather than ignored.
