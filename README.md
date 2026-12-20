@@ -109,6 +109,7 @@ submit_as_you_go=false
 | `requeue_after` | 7 | Positions later to requeue a missed item |
 | `audio_player` | — | Command to play audio; URL appended as last argument |
 | `audio_autoplay` | false | Auto-play a vocabulary reading's audio the first time it comes up each session |
+| `lesson_batch_size` | your WaniKani setting | Lessons per batch in `minaosou lessons` |
 | `submit_as_you_go` | false | Send each review to WaniKani as soon as its item is completed, instead of all of them at the end of the batch. See [Submitting as you go](#submitting-as-you-go). Also `minaosou study --submit-as-you-go` for a single run |
 
 The token can also be supplied via the `WANIKANI_API_TOKEN` environment variable or the `--token` flag. Priority: `--token` > env var > config file.
@@ -118,6 +119,8 @@ The token can also be supplied via the `WANIKANI_API_TOKEN` environment variable
 ```
 minaosou                        # start a review session (default)
 minaosou study --batch-size 20  # session with a custom batch size
+minaosou lessons                # learn the next items WaniKani has waiting
+minaosou lessons --count 3      # … three at a time
 minaosou whoami                 # show account info
 minaosou reviews                # show review schedule for the next 24 h
 minaosou leeches                # list subjects tracked as leeches (repeated wrong answers)
@@ -161,6 +164,14 @@ To hold 100 reviews/day instead, either
 Your history is cached in `~/.config/minaosou/forecast_cache.json`, so only the first run reads it in full (~29 API requests); later runs ask WaniKani for what has changed since and typically cost three. This matters because WaniKani allows 60 requests per minute per account, which a few full sweeps would exhaust. `--refresh` re-reads everything from scratch. The cache holds no credentials — just a fingerprint of your token, so that pointing minaosou at a different account discards it rather than reporting the wrong history.
 
 Two caveats the command states itself: burned items were learned at earlier levels, so they are the easier half of your history and the projection errs optimistic; and WaniKani records misses per question, never per review, so the item-level miss rate is bracketed rather than known exactly — the fitted rate is the one consistent with what your items actually cost.
+
+### Lessons
+
+`minaosou lessons` teaches the items WaniKani proposes next, in WaniKani's own order (by level, then its lesson position within the level), as many at a time as `--count`, `lesson_batch_size` in the config, or the lesson batch size set on WaniKani says, in that order of precedence.
+
+Each item gets a card you page through: what it is made of (radicals, or the kanji of a word with their readings), its meaning with mnemonic and hint, its reading, and examples (the words a kanji appears in, or a word's example sentences). Then the whole batch is quizzed, with the same input and keys as a review. A mistake in the lesson quiz costs nothing and is not tracked as a leech; the item simply comes back until you get it right.
+
+An item is started on WaniKani — moved from your lessons into your reviews — as soon as both its questions are answered right, through the same outbox as reviews, so it survives a dropped connection or quitting half-way. Items you had not finished come back in the next lesson batch.
 
 ### Leech tracking
 
@@ -212,6 +223,17 @@ Two things change with it:
 | `Ctrl-v` | Review schedule overlay |
 | `Ctrl-s` | Retry sending unsent reviews now, instead of waiting for the next automatic attempt |
 | `Esc` / `Ctrl-q` | Quit |
+
+### Lesson cards
+
+| Key | Action |
+|---|---|
+| `→` / `l` / `Enter` / `Space` | Next section (then the next item; after the last, the quiz) |
+| `←` / `h` | Previous section |
+| `n` / `b` | Next item / back to the start of this one (again: the one before) |
+| `p` | Play pronunciation audio |
+| `↑` / `↓` / `j` / `k` | Scroll |
+| `Esc` / `q` | Quit (nothing has been started yet) |
 
 ### Wrong-answer screen
 

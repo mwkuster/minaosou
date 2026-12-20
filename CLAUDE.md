@@ -11,6 +11,7 @@ cabal run minaosou -- --help
 cabal run minaosou -- whoami
 cabal run minaosou -- reviews
 cabal run minaosou -- study --batch-size 5
+cabal run minaosou -- lessons --count 3
 cabal run minaosou -- forecast --lessons 10 --reviews-per-day 100
 ```
 
@@ -23,6 +24,7 @@ batch_size=10
 requeue_after=7
 audio_player=mpv --really-quiet
 submit_as_you_go=false
+lesson_batch_size=5
 ```
 
 `submit_as_you_go` (also `study --submit-as-you-go`) sends each review as its item is completed instead of at the end of the batch; see "Review delivery" below.
@@ -42,12 +44,12 @@ The package is a **library** (`src/`, everything but the entry point) plus a thi
 ### Modules
 
 - **`Api.hs`** — WaniKani REST API client (`req` library). Fetches users, summaries, assignments, subjects; submits reviews. Subjects are batch-fetched in chunks of 100.
-- **`Cli.hs`** — `optparse-applicative` command/option definitions (`WhoAmI`, `Reviews`, `Study`, `Leeches`, `Forecast`, `Init`).
+- **`Cli.hs`** — `optparse-applicative` command/option definitions (`WhoAmI`, `Reviews`, `Study`, `Lessons`, `Leeches`, `Forecast`, `Init`).
 - **`Config.hs`** — Simple key=value config file parser for `~/.config/minaosou/config`.
 - **`ForecastCache.hs`** — Local cache of the two bulk collections `forecast` reads, with `updated_after` incremental refresh. See "Forecasting" below.
 - **`Srs.hs`** — Pure workload model behind `minaosou forecast`: the SRS ladder as an absorbing Markov chain. See "Forecasting" below.
 - **`Outbox.hs`** — The on-disk outbox (`pending_reviews.json`): entries with a kind (only reviews so far), read one entry at a time, and the timestamp rule for a retry.
-- **`Study.hs`** — The flows around the TUI: settings, `Env`, fetching a batch, submitting it, recording it; shared by reviews and leech practice.
+- **`Study.hs`** — The flows around the TUI: settings, `Env`, fetching a batch, submitting it, recording it; shared by reviews, lessons and leech practice. What differs between reviews and lessons when handing over is a `Flow` (outbox kind, entry builder, wording, "is there more").
 - **`SubmitWorker.hs`** — Background delivery of reviews: outbox, retry/backoff, 422 handling. The only writer of the outbox. See "Review delivery" below.
 - **`Romaji.hs`** — Romaji→hiragana converter (longest-match-first lookup table). Handles consonant doubling, palatalized sounds, etc. Used by `Tui.normReading`.
 - **`Tui.hs`** — `brick`-based interactive study session; `runStudyTui :: StudyConfig -> SessionData -> SessionIO -> IO SessionOutcome`. The state and all its logic are in `Tui.State` (pure, tested), key handling in `Tui.Event`, rendering in `Tui.Draw`. See "Session state" below.
@@ -77,11 +79,18 @@ Three things that used to be one flat record of 41 fields:
 
 - **`Quiz`** (`stQuiz`) — the question-and-answer engine: queue, typed input, per-subject `Progress`, `QuizPhase` (`Asking | WrongAnswer | Feedback | SynonymEntry | SynonymSubmitting`), answer tallies. It knows nothing about batches or WaniKani, which is what lets lessons reuse it. `answer` checks a typed answer; `resolve :: Resolution -> Q -> Quiz -> Quiz` (`Correct | Overridden | Missed | Deferred`) is the one transition. "The quiz is over" is `quizDone` (empty queue) and nothing else — there is no `Finished` mode to disagree with it.
 - **`SubmitPhase`** (`stSubmit`) — where the batch stands once the quiz is done: `NotSubmitted | Confirming | InFlight progress previousResult | Settled result | Failed text`. Everything the Done screen shows is derived from it (`submitBanner`, `hasNextBatch`, `shownDetails`, `wasSubmitted`). Do not add a flag next to it; the old code had a banner whose presence meant "submitted", a mode, a progress field and three booleans kept in step by hand.
-- **`SessionKind`** (`stKind`) — `Reviews AtEnd | Reviews AsCompleted | LeechPractice`. Lessons will be a fourth; test with `isPractice`/`deliversAsCompleted`, not by matching in the draw or event code.
+- **`SessionKind`** (`stKind`) — `Reviews AtEnd | Reviews AsCompleted | LeechPractice | Lessons`; test with `isPractice`/`isLessons`/`deliversAsCompleted`, not by matching in the draw or event code.
+- **`Teach`** (`stTeach`) — a lesson batch's cards, `Just` while they are shown and `Nothing` once the quiz begins (and always for reviews). `sections` decides which of `Composition | Meaning | Reading | Examples` an item's card has; paging is `teachForward`/`teachBack`/`teachNextItem`/`teachPrevItem`, all pure and tested. `onScreenSubject` is the item being looked at — the card while teaching, the question after — and is what time is charged to and audio plays for. Card keys are plain letters (no text entry).
 
 The rules are pure functions with tests, and the event handlers only call them: `beginSubmit`, `applySubmitDone`, `applySubmitProgress`, `shouldAutoSubmit`, `shouldResubmit`, `doneCtrlS`, `applySynonymDone`. `initSession` builds the starting state for the program and for the tests alike.
 
 `Tui.Event.handleEvent` takes one `SessionEnv` (the session's `SessionIO` actions plus the channel). Dispatch is: overlay open → overlay keys; quiz not done → by `QuizPhase`; quiz done → by `SubmitPhase`. Background work goes through `background`, and the session is left through `leaveSession`/`leaveForNextBatch` (today `halt`; these are the two places that change when a session becomes one screen of a longer-lived app).
+
+### Lessons (`Study.runLessons`)
+
+The queue is `GET /assignments?immediately_available_for_lessons=true`, all of it, each with its level. Lessons already in the outbox waiting to be started, and anything above min(user level, `subscription.max_level_granted`), are left out. Only the levels the first N can come from have their subjects fetched; `Api.lessonOrder` sorts by (level, `lesson_position`, id) — WaniKani's own order — and the first N are the batch (`chooseLessons`). N is `--count`, then `lesson_batch_size`, then the user's `preferences.lessons_batch_size`, then 5.
+
+A lesson session is a `Lessons` session: cards first, then the quiz, and every item handed over as it completes (`deliversAsCompleted`), as an `Outbox.Start` entry → `PUT /assignments/<id>/start`. A 422 on a start is resolved like a review's, by asking whether the assignment is still in the lesson queue. What WaniKani answers to a *duplicate* start is undocumented and has not been observed; if it is not a 422 the entry would be refused twice and dropped, which is harmless for a start but shows a misleading message. `recordableWrongCounts` is `Nothing` for lessons: their misses never reach the leech history.
 
 ### Session accuracy
 

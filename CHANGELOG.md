@@ -1,5 +1,9 @@
 # Revision history for minaosou
 
+## Unreleased
+
+* **Lessons.** `minaosou lessons` teaches the items WaniKani proposes next, in its own order: each on a card you page through (composition, meaning, reading, examples), then a quiz on the batch. An item is started on WaniKani as soon as you have answered it right, through the same outbox as reviews, so nothing learned is lost to a dropped connection. Mistakes in a lesson quiz cost nothing and are not tracked as leeches. The batch size is your WaniKani setting unless `lesson_batch_size` or `--count` says otherwise.
+
 ## 1.4.0 -- 2026-12-20
 
 Mostly groundwork: the code was rearranged for what comes next (learning new items, and a home screen), which changes nothing you see. The fixes below came out of going through it.
