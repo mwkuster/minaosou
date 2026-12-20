@@ -49,10 +49,10 @@ import Util (shortErr)
 import Control.Applicative ((<|>))
 import Control.Exception (SomeException, finally, try)
 import Control.Monad (forM_, when)
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (intercalate, nub, sortOn)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Time (TimeZone, UTCTime, getCurrentTime, getCurrentTimeZone)
@@ -129,6 +129,11 @@ data Env = Env
     -- batch has to see a synonym added during this one. It decides what is
     -- accepted, and adding a second synonym sends WaniKani the complete
     -- list, so a stale copy would wipe out the first.
+  , envSubjects  :: IORef (M.Map Api.SubjectId Api.Subject)
+    -- ^ Every subject fetched so far this run. Subjects are reference data
+    -- that does not change within a run, and the same kanji and radicals
+    -- turn up around batch after batch; each is fetched once. Kept without
+    -- the user's synonyms, which 'subjectsFor' adds as they stand.
   , envPractice  :: IORef (Maybe [Api.SubjectId])
     -- ^ The leeches still to practise this run, worst first; 'Nothing'
     -- until practice is first started.
@@ -140,7 +145,20 @@ newEnv token settings =
     <$> Api.getUser token
     <*> getCurrentTimeZone
     <*> (Api.getMeaningSynonyms token >>= newIORef)
+    <*> newIORef M.empty
     <*> newIORef Nothing
+
+-- | These subjects, fetched only if this run has not seen them yet, with
+-- the user's current synonyms. Ids WaniKani does not know are left out.
+subjectsFor :: Env -> [Api.SubjectId] -> IO [Api.Subject]
+subjectsFor env ids = do
+  known <- readIORef (envSubjects env)
+  let missing = nub [ i | i <- ids, not (i `M.member` known) ]
+  fetched <- if null missing then pure [] else Api.getSubjectsByIds (envToken env) missing
+  cache <- atomicModifyIORef' (envSubjects env) $ \m ->
+    let m' = M.union m (M.fromList [ (Api.subjId x, x) | x <- fetched ]) in (m', m')
+  materials <- readIORef (envMaterials env)
+  pure (applyStudyMaterials materials (mapMaybe (`M.lookup` cache) ids))
 
 -- | The same run with changed settings (from the Settings screen).
 withSettings :: Settings -> Env -> Env
@@ -211,14 +229,14 @@ data Batch = Batch
 -- | Fetch what a session on these subjects needs.
 loadBatch :: Env -> [Api.SubjectId] -> [Api.Assignment] -> IO Batch
 loadBatch env subjectIds assignments =
-  Api.getSubjectsByIds (envToken env) subjectIds >>= \subjects -> loadBatchOf env subjects assignments
+  subjectsFor env subjectIds >>= \subjects -> loadBatchOf env subjects assignments
 
 -- | 'loadBatch' for subjects already fetched.
 loadBatchOf :: Env -> [Api.Subject] -> [Api.Assignment] -> IO Batch
 loadBatchOf env fetched assignments = do
   materials <- readIORef (envMaterials env)
   let subjects = applyStudyMaterials materials fetched
-  context   <- fetchSubjectContext (envToken env) materials subjects
+  context   <- fetchSubjectContext env subjects
   history   <- History.loadHistory
   let subjToAsg = M.fromList [ (Api.asSubjectId a, a) | a <- assignments ]
   pure Batch
@@ -552,7 +570,7 @@ prepareLessonBatch env worker = do
   if null candidates
     then pure Nothing
     else do
-      subjects <- Api.getSubjectsByIds (envToken env) (map (Api.asSubjectId . fst) candidates)
+      subjects <- subjectsFor env (map (Api.asSubjectId . fst) candidates)
       let chosen = chooseLessons size subjects
           chosenIds = Set.fromList (map Api.subjId chosen)
       Just <$> loadBatchOf env chosen
@@ -655,10 +673,10 @@ applyStudyMaterials sms = map patch
 -- build a lookup map covering both the batch itself and everything
 -- referenced from it. Used to render the Ctrl-a overlay and wrong-answer
 -- hints.
-fetchSubjectContext :: String -> M.Map Api.SubjectId Api.StudyMaterial -> [Api.Subject] -> IO (M.Map Api.SubjectId Api.Subject)
-fetchSubjectContext t sms subjects = do
+fetchSubjectContext :: Env -> [Api.Subject] -> IO (M.Map Api.SubjectId Api.Subject)
+fetchSubjectContext env subjects = do
   let compIds = nub [ cid | s <- subjects, cid <- Api.subjComponentIds s ]
-  compSubjects <- applyStudyMaterials sms <$> Api.getSubjectsByIds t compIds
+  compSubjects <- subjectsFor env compIds
   -- One level deeper: the radicals each component kanji is itself built
   -- from, so the Ctrl-a overlay can show a vocabulary's component kanji
   -- together with their radical composition. Ids already covered by the
@@ -672,21 +690,21 @@ fetchSubjectContext t sms subjects = do
         , rid <- Api.subjComponentIds c
         , not (rid `Set.member` known)
         ]
-  subCompSubjects <- applyStudyMaterials sms <$> Api.getSubjectsByIds t subCompIds
+  subCompSubjects <- subjectsFor env subCompIds
   let amalgIds = nub
         [ aid
         | s <- subjects
         , Api.subjType s == Api.Kanji
         , aid <- Api.subjAmalgamationIds s
         ]
-  amalgSubjects <- applyStudyMaterials sms <$> Api.getSubjectsByIds t amalgIds
+  amalgSubjects <- subjectsFor env amalgIds
   let simIds = nub
         [ vid
         | s <- subjects
         , Api.subjType s == Api.Kanji
         , vid <- Api.subjVisuallySimilarIds s
         ]
-  simSubjects <- applyStudyMaterials sms <$> Api.getSubjectsByIds t simIds
+  simSubjects <- subjectsFor env simIds
   pure $ M.fromList
     [ (Api.subjId s, s)
     | s <- subjects ++ compSubjects ++ subCompSubjects ++ amalgSubjects ++ simSubjects
