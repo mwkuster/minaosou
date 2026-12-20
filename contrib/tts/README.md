@@ -34,6 +34,16 @@ both are Apache-2.0-licensed.
    It listens on `http://127.0.0.1:17600` (the container's 17493, published
    to localhost only).
 
+   With an AMD GPU, check that it was found: `docker logs voicebox | grep GPU:`
+   should name your card, not "CPU only". If it says CPU, look at
+   `docker exec voicebox python -c "import torch; print(torch.__version__)"`:
+   `+cu…` instead of `+rocm…` means the image ended up with the NVIDIA build of
+   PyTorch -- voicebox's ROCm build lets its requirements replace the ROCm one
+   with a newer CUDA one. Pinning the ROCm `torch`/`torchaudio` with a pip
+   constraints file in the Dockerfile's ROCm step fixes it. With an extra
+   integrated Radeon, give the container only the discrete GPU's render node
+   and set `HSA_OVERRIDE_GFX_VERSION` for its family (11.0.0 for RDNA3).
+
 2. Download the engine once, in voicebox's own interface (Models) or with its
    API; voicebox refuses to speak with an engine that is not downloaded yet,
    and the script passes that message on.
@@ -46,11 +56,14 @@ both are Apache-2.0-licensed.
    printf '学校へ行く。' | minaosou-voicebox | mpv -   # try it
    ```
 
-   The defaults are engine `kokoro` and voice `kokoro:jf_alpha`. If
-   `--voices` lists them differently, set the voice in `tts_command`:
+   The default is Qwen3-TTS (engine `qwen_custom_voice`, "Qwen CustomVoice"
+   in voicebox's Models) with its Japanese voice `Ono_Anna`; on an RX 7900 it
+   reads a five-second sentence in about three and a half. Kokoro is smaller
+   and sounds flatter; to use it, download it and name engine and voice in
+   `tts_command`:
 
    ```
-   tts_command=VOICEBOX_VOICE=kokoro:jf_nezumi ~/bin/minaosou-voicebox
+   tts_command=VOICEBOX_MODEL=kokoro VOICEBOX_VOICE=kokoro:jf_nezumi ~/bin/minaosou-voicebox
    ```
 
 4. Set it in minaosou: `tts_command=~/bin/minaosou-voicebox` in the config,
