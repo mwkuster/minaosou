@@ -1,3 +1,4 @@
+{-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE OverloadedStrings #-}
 
@@ -8,9 +9,12 @@ module Config
   , initConfig
   , defaultBatchSize
   , defaultRequeueAfter
+  , setConfigValues
+  , saveConfigValues
+  , configPath
   ) where
 
-import Control.Exception (IOException, catch)
+import Control.Exception (IOException, catch, try)
 import Data.Char (isSpace, toLower)
 import System.Directory
   ( XdgDirectory(XdgConfig)
@@ -19,7 +23,7 @@ import System.Directory
   , getXdgDirectory
   , renameFile
   )
-import System.FilePath ((</>))
+import System.FilePath ((</>), takeDirectory)
 import System.IO (hFlush, readFile', stdout)
 #ifdef HAS_POSIX
 import Data.Bits ((.|.))
@@ -93,6 +97,39 @@ lookupKey key ls =
 
 trim :: String -> String
 trim = dropWhile isSpace . reverse . dropWhile isSpace . reverse
+
+configPath :: IO FilePath
+configPath = do
+  base <- getXdgDirectory XdgConfig "minaosou"
+  pure (base </> "config")
+
+-- | Change some keys in a config file's text, and nothing else: comments,
+-- blank lines, other keys and their order stay as they were. A key that is
+-- there gets its value replaced in place; one that is not is added at the
+-- end; 'Nothing' removes the key.
+setConfigValues :: [(String, Maybe String)] -> String -> String
+setConfigValues changes content =
+  unlines (concatMap rewrite (lines content) ++ added)
+  where
+    keyOf line = case trim line of
+      t@(c : _) | c /= '#', (k, '=' : _) <- break (== '=') t -> Just (trim k)
+      _ -> Nothing
+    present = [ k | Just k <- map keyOf (lines content) ]
+    rewrite line = case keyOf line >>= \k -> (,) k <$> lookup k changes of
+      Just (k, Just v) -> [k <> "=" <> v]
+      Just (_, Nothing) -> []
+      Nothing -> [line]
+    added = [ k <> "=" <> v | (k, Just v) <- changes, k `notElem` present ]
+
+-- | Write changed keys into the config file (see 'setConfigValues'), with
+-- the same owner-only permissions as @minaosou init@ gives it.
+saveConfigValues :: [(String, Maybe String)] -> IO (Either String ())
+saveConfigValues changes = do
+  path <- configPath
+  existing <- readFile' path `catch` \(_ :: IOException) -> pure ""
+  r <- try (do createDirectoryIfMissing True (takeDirectory path)
+               writeConfigFile path (setConfigValues changes existing))
+  pure (either (\(e :: IOException) -> Left (show e)) Right r)
 
 -- | Interactively create (or overwrite) ~/.config/minaosou/config.
 -- Prompts for each value; pressing Enter accepts the shown default.

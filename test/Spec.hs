@@ -283,6 +283,28 @@ configSpec = describe "parseConfig" $ do
     it "is Nothing for an unrecognized value" $
       Config.cfgAudioAutoplay (Config.parseConfig "audio_autoplay=maybe") `shouldBe` Nothing
 
+    describe "setConfigValues" $ do
+      let file = "# my settings\ntoken=abc\n\nbatch_size=10\n# audio\naudio_player=mpv\n"
+      it "replaces a value in place, keeping comments and order" $
+        Config.setConfigValues [("batch_size", Just "20")] file
+          `shouldBe` "# my settings\ntoken=abc\n\nbatch_size=20\n# audio\naudio_player=mpv\n"
+      it "adds a key that is not there at the end" $
+        Config.setConfigValues [("lesson_batch_size", Just "3")] file
+          `shouldBe` file <> "lesson_batch_size=3\n"
+      it "removes a key set to nothing" $
+        Config.setConfigValues [("audio_player", Nothing)] file
+          `shouldBe` "# my settings\ntoken=abc\n\nbatch_size=10\n# audio\n"
+      it "does not touch a key that is only mentioned in a comment" $
+        Config.setConfigValues [("batch_size", Just "5")] "# batch_size=99\n"
+          `shouldBe` "# batch_size=99\nbatch_size=5\n"
+      it "leaves keys it was not asked about, the token above all, alone" $
+        Config.cfgToken (Config.parseConfig (Config.setConfigValues [("batch_size", Just "5")] file))
+          `shouldBe` Just "abc"
+      it "reads back what it wrote" $ do
+        let cfg = Config.parseConfig (Config.setConfigValues
+                    [("batch_size", Just "7"), ("submit_as_you_go", Just "false")] file)
+        (Config.cfgBatchSize cfg, Config.cfgSubmitAsYouGo cfg) `shouldBe` (Just 7, Just False)
+
     it "parses submit_as_you_go" $
       Config.cfgSubmitAsYouGo (Config.parseConfig "submit_as_you_go=true") `shouldBe` Just True
     it "leaves submit_as_you_go unset when absent, so the default applies" $
