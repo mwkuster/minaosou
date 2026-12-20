@@ -172,7 +172,7 @@ Retiring a leech doesn't erase its record, though: if it ever comes up wrong aga
 
 ### Submission reliability
 
-Every WaniKani API call retries automatically on transient failures — connection drops, timeouts, HTTP 429/5xx — with exponential backoff (up to 4 retries, capped at 8s per attempt). It never retries on a 4xx like an expired token, since that can't be fixed by trying again.
+Reads from WaniKani — the items of a batch, the review schedule, the forecast's history — are retried on transient failures (a dropped connection, a timeout, HTTP 429/5xx): up to four more attempts, half a second apart at first and doubling. A 4xx like an expired token is not retried, since trying again cannot fix it. Sending reviews has its own, more patient retrying, described next.
 
 Reviews are never sent straight from memory. Each one is first written to an outbox file, `~/.config/minaosou/pending_reviews.json`, then sent, and only removed from the file once WaniKani has confirmed it. So whatever interrupts the sending — the connection dropping, the terminal being closed, the machine losing power — the answer is still on disk.
 
@@ -184,7 +184,9 @@ While reviews cannot get through, minaosou keeps trying in the background (after
 
 Anything still unsent when you quit is sent at the start of the next `minaosou study`, with the time it was really answered, while that session is already under way. Since an assignment stays "available" on WaniKani until its review lands, an item with a review still in the outbox is left out of the new batch, so you're never asked to re-answer something you already answered.
 
-A review that WaniKani rejects outright is checked against your review queue: if the item is no longer due, an earlier attempt got through and only its confirmation was lost, so it is dropped as recorded. If WaniKani still refuses it for another reason, it stays in the outbox and is tried again next run.
+A review that WaniKani rejects outright is checked against your review queue: if the item is no longer due, an earlier attempt got through and only its confirmation was lost, so it is dropped as recorded. If WaniKani still refuses it for another reason, it stays in the outbox and is tried once more on the next run (or when you press `Ctrl-s`). If it is refused again, it is dropped, with a message, and its item comes up for review again — as long as a review sits in the outbox its item is left out of every batch, so keeping a review WaniKani will never take would mean never being asked that item again.
+
+The outbox file is read one entry at a time. An entry written by a newer version of minaosou that this one does not understand is left in place rather than discarded, and a file that cannot be read at all is moved aside (`pending_reviews.json.unreadable-<time>`) instead of being overwritten.
 
 ### Submitting as you go
 

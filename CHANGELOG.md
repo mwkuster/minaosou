@@ -1,5 +1,18 @@
 # Revision history for minaosou
 
+## Unreleased
+
+Mostly groundwork: the code was rearranged for what comes next (learning new items, and a home screen), which changes nothing you see. The fixes below came out of going through it.
+
+* **A dropped connection is now retried when reading from WaniKani.** Fetching a batch, the review schedule or the forecast's history was meant to retry on a failed connection and never did -- the check that decides whether to retry was looking for the error in a form it never arrives in -- so a single network blip ended the command with an error. It now tries up to four more times. Retries also wait their turn in the rate limit, which they used to skip.
+* **A review WaniKani keeps refusing no longer blocks its item for good.** A refused review stayed in the outbox indefinitely, and an item with a review in the outbox is left out of every batch (it is still "due" on WaniKani and must not be asked twice) -- so that item could never be reviewed again without editing the file by hand. A review is now tried once more on the next run, and if it is refused again it is dropped, with a message, and the item comes back.
+* **An outbox file that cannot be read is no longer overwritten.** If `pending_reviews.json` did not parse as a whole, it was treated as empty and replaced by the next review saved. It is now read entry by entry: entries this version does not understand are kept in place, and a file that is not readable at all is moved aside.
+* **`Esc` works while a synonym is being added.** "Adding synonym…" ignored every key until WaniKani answered, which on a bad connection could be a long time. `Esc` now goes back to the wrong-answer screen without waiting; the synonym is still recorded when the answer arrives.
+* **Adding a second synonym to an item in a later batch no longer drops the first.** The list of your synonyms was fetched once per run, so a synonym added in one batch was missing when the next batch sent WaniKani the complete new list for the same item.
+* `minaosou leeches` lines its columns up when an item's name contains kanji.
+* A study session starts one request sooner: it no longer fetches a review schedule before you ask for it.
+* The release workflow runs the test suite before building binaries.
+
 ## 1.3.0 -- 2026-12-02
 
 * **Reviews can be sent as you answer them.** With `submit_as_you_go=true` in the config (or `minaosou study --submit-as-you-go` for one run), each review goes to WaniKani the moment its item is completed, and the Done screen comes up with the results already in. Quitting part-way then keeps the items you finished instead of discarding the batch, and a large batch no longer stops at the end to wait out WaniKani's rate limit. Off by default: without it, nothing is sent until you press `Ctrl-s`, as before.

@@ -34,8 +34,10 @@ Run tests: `cabal test`
 ## Architecture
 
 This is a WaniKani (kanji/vocabulary SRS) CLI+TUI app. The study flow:
-1. `Main.hs` parses args, loads config, resolves token
-2. For `study`: fetch available assignments from API → fetch subject details → run interactive TUI → optionally submit results back to WaniKani
+1. `Main.hs` parses args, loads config, resolves token, dispatches
+2. For `study`: `Study.runReviews` fetches available assignments → subject details → runs the interactive TUI on the batch → submits results back to WaniKani → goes round again
+
+The package is a **library** (`src/`, everything but the entry point) plus a thin executable (`app/Main.hs`) and a test suite, both of which depend on the library. A new module goes in the library's `exposed-modules`, once.
 
 ### Modules
 
@@ -44,10 +46,11 @@ This is a WaniKani (kanji/vocabulary SRS) CLI+TUI app. The study flow:
 - **`Config.hs`** — Simple key=value config file parser for `~/.config/minaosou/config`.
 - **`ForecastCache.hs`** — Local cache of the two bulk collections `forecast` reads, with `updated_after` incremental refresh. See "Forecasting" below.
 - **`Srs.hs`** — Pure workload model behind `minaosou forecast`: the SRS ladder as an absorbing Markov chain. See "Forecasting" below.
-- **`PendingReviews.hs`** — The on-disk review outbox (`pending_reviews.json`) and the `created_at` rule for a retry.
+- **`Outbox.hs`** — The on-disk outbox (`pending_reviews.json`): entries with a kind (only reviews so far), read one entry at a time, and the timestamp rule for a retry.
+- **`Study.hs`** — The flows around the TUI: settings, `Env`, fetching a batch, submitting it, recording it; shared by reviews and leech practice.
 - **`SubmitWorker.hs`** — Background delivery of reviews: outbox, retry/backoff, 422 handling. The only writer of the outbox. See "Review delivery" below.
 - **`Romaji.hs`** — Romaji→hiragana converter (longest-match-first lookup table). Handles consonant doubling, palatalized sounds, etc. Used by `Tui.normReading`.
-- **`Tui.hs`** — `brick`-based interactive study session. Manages a queue of questions (`QMeaning`/`QReading`), tracks per-subject progress, and produces `Submission` records. Modes: Normal → WrongAnswer → Feedback → ConfirmSubmit → Finished.
+- **`Tui.hs`** — `brick`-based interactive study session; `runStudyTui :: StudyConfig -> SessionData -> SessionIO -> IO SessionOutcome`. The state and all its logic are in `Tui.State` (pure, tested), key handling in `Tui.Event`, rendering in `Tui.Draw`. See "Session state" below.
 
 ### TUI Keybindings
 - `Enter` — submit answer
@@ -64,13 +67,25 @@ This is a WaniKani (kanji/vocabulary SRS) CLI+TUI app. The study flow:
 
 The top-right corner shows elapsed session time (`⏱ MM:SS`, `H:MM:SS` past the hour). A background thread in `Tui.withTicker` posts a `Tick` event once a second, which updates `stClock` (and polls the review delivery, see "Review delivery"); `stSessionStart` is the wall clock at TUI start. The timer is a row in the layout, not a `Brick` layer — a layer over the corner covers the box border underneath it.
 
-The clock **stops** when the last item leaves the queue: `Tui.Event.accountTime` runs after every key event and calls `freezeClock`, which sets `stSessionEnd` once `stQueue` is empty. Display reads `stSessionEnd` in preference to `stClock`, so ticks after the end are ignored. Freezing on a key event rather than on a `Tick` keeps the stop time at the moment of the last answer.
+The clock **stops** when the last item leaves the queue: `Tui.Event.accountTime` runs after every key event and calls `freezeClock`, which sets `stSessionEnd` once the quiz is done. Display reads `stSessionEnd` in preference to `stClock`, so ticks after the end are ignored. Freezing on a key event rather than on a `Tick` keeps the stop time at the moment of the last answer.
 
 The same hook charges the interval since `stLastSample` to whichever subject was on screen for it (`chargeTime` → `stSubjTime`), so an item's total covers both its questions, wrong-answer screens, overlays, and requeued retries. The Done screen shows `avg/item:` and an `avg:` column per breakdown row; the per-row denominator counts only subjects that got screen time, so an abandoned session isn't averaged over items it never showed. It deliberately does **not** repeat the session total — the stopped corner timer is already showing it.
 
+### Session state (`Tui.State`)
+
+Three things that used to be one flat record of 41 fields:
+
+- **`Quiz`** (`stQuiz`) — the question-and-answer engine: queue, typed input, per-subject `Progress`, `QuizPhase` (`Asking | WrongAnswer | Feedback | SynonymEntry | SynonymSubmitting`), answer tallies. It knows nothing about batches or WaniKani, which is what lets lessons reuse it. `answer` checks a typed answer; `resolve :: Resolution -> Q -> Quiz -> Quiz` (`Correct | Overridden | Missed | Deferred`) is the one transition. "The quiz is over" is `quizDone` (empty queue) and nothing else — there is no `Finished` mode to disagree with it.
+- **`SubmitPhase`** (`stSubmit`) — where the batch stands once the quiz is done: `NotSubmitted | Confirming | InFlight progress previousResult | Settled result | Failed text`. Everything the Done screen shows is derived from it (`submitBanner`, `hasNextBatch`, `shownDetails`, `wasSubmitted`). Do not add a flag next to it; the old code had a banner whose presence meant "submitted", a mode, a progress field and three booleans kept in step by hand.
+- **`SessionKind`** (`stKind`) — `Reviews AtEnd | Reviews AsCompleted | LeechPractice`. Lessons will be a fourth; test with `isPractice`/`deliversAsCompleted`, not by matching in the draw or event code.
+
+The rules are pure functions with tests, and the event handlers only call them: `beginSubmit`, `applySubmitDone`, `applySubmitProgress`, `shouldAutoSubmit`, `shouldResubmit`, `doneCtrlS`, `applySynonymDone`. `initSession` builds the starting state for the program and for the tests alike.
+
+`Tui.Event.handleEvent` takes one `SessionEnv` (the session's `SessionIO` actions plus the channel). Dispatch is: overlay open → overlay keys; quiz not done → by `QuizPhase`; quiz done → by `SubmitPhase`. Background work goes through `background`, and the session is left through `leaveSession`/`leaveForNextBatch` (today `halt`; these are the two places that change when a session becomes one screen of a longer-lived app).
+
 ### Session accuracy
 
-The Done screen's `accuracy:` line is **items, not answers**: `Tui.State.sessionItemTally` splits `stProgress` into items that came out clean and items missed at least once, and `formatAccuracy` renders the share as `85.0%  (17/20 items)`. The counts above it (`correct:`/`wrong:`) are answer-level and deliberately do not divide into it — a requeued item contributes several answers but one item — which is why the line carries its own `n/N items` fraction. The tally is the same one `drawBreakdown` groups by type and SRS stage, via the shared `missedItem` predicate, so the headline always adds up to the rows below it. An overridden answer is not a miss, so an overridden item counts as clean, matching what gets submitted for it. The line is coloured by `accuracyBand`: green (`ok`) from 80%, yellow (`warn`) from 60%, red (`bad`) below — the thresholds sit in `Tui.State` next to the ratio rather than in the guard that picks the attribute, so they are tested.
+The Done screen's `accuracy:` line is **items, not answers**: `Tui.State.sessionItemTally` splits the quiz's progress map into items that came out clean and items missed at least once, and `formatAccuracy` renders the share as `85.0%  (17/20 items)`. The counts above it (`correct:`/`wrong:`) are answer-level and deliberately do not divide into it — a requeued item contributes several answers but one item — which is why the line carries its own `n/N items` fraction. The tally is the same one `drawBreakdown` groups by type and SRS stage, via the shared `missedItem` predicate, so the headline always adds up to the rows below it. An overridden answer is not a miss, so an overridden item counts as clean, matching what gets submitted for it. The line is coloured by `accuracyBand`: green (`ok`) from 80%, yellow (`warn`) from 60%, red (`bad`) below — the thresholds sit in `Tui.State` next to the ratio rather than in the guard that picks the attribute, so they are tested.
 
 ### Submitting reviews and `created_at`
 
@@ -87,8 +102,8 @@ instead made one skewed clock fail a whole batch: on 2026-08-24 a machine ~10s
 ahead had all 26 reviews rejected, and the identical payload was accepted minutes
 later once the clock was corrected.
 
-`PendingReviews.retryCreatedAt` is the exception, and the one rule the worker
-applies to every attempt: a review handed over more than `clockSkewMargin` (60s)
+`Outbox.retryStamp` is the exception, and the one rule the worker applies to
+every attempt: a review handed over more than `clockSkewMargin` (60s)
 ago does pass that time, because WaniKani schedules the next review from
 `created_at` and dropping it would push the schedule to the retry. A timestamp
 barely in the past is more likely a fast clock than a real answer time, so it is
@@ -107,21 +122,37 @@ moves the assignment out of the queue. Do not add a path that POSTs a review
 without `enqueue`; that was the bug class behind the 2026-07 lost-review
 incidents (a network call between "answered" and "persisted").
 
+- **Entries.** An `Outbox.Entry` has a kind (`What`; only `Review` so far),
+  and everything in the worker is keyed by `(Kind, AssignmentId)`. The worker
+  does not know what a review is: it moves entries through `Deps.dSend` and
+  gets a `Receipt` back. A second kind (starting a lesson) adds a constructor
+  to `What`, `Kind` and `Receipt`, a case in `Study.workerDeps`, and nothing in
+  the worker.
+- **The file** keeps the name and field names 1.3.0 wrote. It is read one
+  entry at a time (`decodeOutbox`): entries this version cannot read are
+  carried through every rewrite (`ldForeign`), and a file that is not an
+  outbox at all is moved aside (`ldSetAside`) rather than loaded as empty and
+  overwritten.
 - **Modes.** With `submit_as_you_go`, `Tui.Event.handOverCompleted` runs after
   every event that can advance the queue and enqueues each item from
   `completedUnsent` (complete = both questions right; nothing can change it
   afterwards, since override and synonym-add happen before completion). When the
-  queue empties it calls `startSubmit` itself. Without it, `startSubmit` runs on
-  Ctrl-s + confirm. Either way `Main.submitBatch` enqueues *every* review of the
-  batch — `enqueue` is idempotent per batch — and `awaitSettled` waits for the
-  outcomes. `beginBatch` clears outcomes between batches, because assignment ids
-  recur within one long process.
+  quiz is done, `shouldAutoSubmit` has it call `startSubmit` itself. Without it,
+  `startSubmit` runs on Ctrl-s + confirm. Either way `Study.submitReviews`
+  enqueues *every* review of the batch — `enqueue` is idempotent per batch — and
+  `awaitSettled` waits for the outcomes. `beginBatch` clears outcomes between
+  batches, because assignment ids recur within one long process.
 - **Link state.** `Online` sends waves of `defaultWaveSize` (8). A failure that
   may pass (no status, 408, 429, 5xx) makes it `Offline`: one probe at a time on
   `defaultBackoff` (2s doubling to 60s), rotating through the outbox so one
   review that keeps failing cannot block the rest. 401/403 makes it `Halted`
   until Ctrl-s (`retryNow`). Other 4xx set that one review aside (`Refused`):
   kept in the file, not retried this session.
+- **A refused review is dropped at its second refusal** (`maxRefusals`,
+  counted in the file as `refusals`), with a message, and its item comes back.
+  Keeping it for ever was worse than losing the answer: an assignment with a
+  review in the outbox is left out of every batch, so the item could never be
+  reviewed again.
 - **422** is ambiguous (see above), so `decide` asks whether the assignment is
   still due: not due → `AlreadyRecorded`, dropped; still due and stamped →
   resend unstamped; still due and unstamped → `Refused`; could not ask → stays
@@ -132,19 +163,35 @@ incidents (a network call between "answered" and "persisted").
   channel can run on the TUI thread itself (the rate-limit listener fires inside
   whatever thread made the request) and deadlock on a full channel.
 - **Partial results.** If the link is down, `awaitSettled` returns early and the
-  `SubmitResult` has `srPending > 0`; `resubmitOnceThrough` asks for the result
-  again once `snQueued` reaches 0, which is when `stHasMore` gets set.
+  `SubmitResult` has `srPending > 0`; `shouldResubmit` has the result asked for
+  again once `snQueued` reaches 0, which is when it can say whether there is a
+  next batch.
 - **Leech history.** `recordableWrongCounts` covers the whole batch once
   submitted, and otherwise the subjects in `stEnqueued` — an abandoned
   as-you-go session still records the misses of the items it sent.
-- **On exit** `Main.farewell` gives in-flight requests up to 15s (`drain`) and
+- **On exit** `Study.farewell` gives in-flight requests up to 15s (`drain`) and
   prints what is still unsent. `Submitting` mode accepts Esc for the same
   reason it is safe everywhere: the outbox already has everything.
 - **Not handled:** two `minaosou study` processes at once share the outbox file
   without a lock and can overwrite each other's entries.
 - **Tests** (`test/SubmitWorkerSpec.hs`) drive the worker through `Deps` against
-  a fake WaniKani. The TUI wiring (`handOverCompleted`, `startSubmit`) has no
-  automated test.
+  a fake WaniKani. The decisions of the TUI wiring are tested as pure functions
+  (see "Session state"); what is still untested is the thin `EventM` layer that
+  calls them, and nothing here has been run against a real review submission
+  by an automated test.
+
+### HTTP retries (`Api.runApi`)
+
+`req`'s own retry is switched off (`plainHttpConfig`). It retried inside the
+request, past the rate limiter, and its exception judge is shown the *bare*
+http-client exception — the judge this module used to install matched the
+`VanillaHttpException`-wrapped form, so a failed connection was never retried
+at all. The policy is now `Api.retryingWith`: a slot from the limiter before
+**every** attempt, then up to four retries (`retryDelay`: 0.5s doubling) on
+`Util.isTransientFailure`. `runApiWith Once` is for the review delivery
+(`createReview`, the still-due check), where `SubmitWorker` is the retry
+policy. When matching an HTTP exception, go through `Util.httpStatus` /
+`isTransientFailure`, which see through both forms.
 
 ### Submission progress and the rate limit
 
@@ -175,7 +222,7 @@ data Progress = Progress
 
 -- What gets submitted back to WaniKani
 data Submission = Submission
-  { subAssignmentId :: Int, subWrongMeaning :: Int, subWrongReading :: Int }
+  { subAssignmentId :: AssignmentId, subWrongMeaning :: Int, subWrongReading :: Int }
 
 -- SRS stage category (Initiate/Apprentice/Guru/Master/Enlightened/Burned).
 -- Assignment carries the current SRS stage; the post-review stage is read
