@@ -42,6 +42,11 @@ kanjiSubj = Api.Subject
   , Api.subjAuxBlacklist = []
   , Api.subjUserSynonyms = []
   , Api.subjStudyMaterialId = Nothing
+  , Api.subjMeaningHint = Nothing
+  , Api.subjReadingHint = Nothing
+  , Api.subjContextSentences = []
+  , Api.subjPartsOfSpeech = []
+  , Api.subjLessonPosition = 0
   }
 
 -- Radical (no reading question)
@@ -63,6 +68,11 @@ radicalSubj = Api.Subject
   , Api.subjAuxBlacklist = []
   , Api.subjUserSynonyms = []
   , Api.subjStudyMaterialId = Nothing
+  , Api.subjMeaningHint = Nothing
+  , Api.subjReadingHint = Nothing
+  , Api.subjContextSentences = []
+  , Api.subjPartsOfSpeech = []
+  , Api.subjLessonPosition = 0
   }
 
 -- Vocab subject
@@ -84,6 +94,11 @@ vocabSubj = Api.Subject
   , Api.subjAuxBlacklist = []
   , Api.subjUserSynonyms = []
   , Api.subjStudyMaterialId = Nothing
+  , Api.subjMeaningHint = Nothing
+  , Api.subjReadingHint = Nothing
+  , Api.subjContextSentences = []
+  , Api.subjPartsOfSpeech = []
+  , Api.subjLessonPosition = 0
   }
 
 mkQ :: Api.Subject -> Tui.QKind -> Tui.Q
@@ -102,7 +117,8 @@ config0 = Tui.StudyConfig
 
 data0 :: Tui.SessionData
 data0 = Tui.SessionData
-  { Tui.sdUser        = Api.User { Api.userUsername = "test", Api.userLevel = 1, Api.userProfileUrl = "" }
+  { Tui.sdUser        = Api.User { Api.userUsername = "test", Api.userLevel = 1, Api.userProfileUrl = ""
+                                   , Api.userLessonsBatchSize = Nothing, Api.userMaxLevelGranted = 60 }
   , Tui.sdTZ          = utc
   , Tui.sdSubjects    = []
   , Tui.sdAllSubjects = M.empty

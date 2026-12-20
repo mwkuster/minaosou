@@ -37,6 +37,11 @@ module Api
   , getAvailableAssignments
   , getAssignmentsBySubjectIds
   , getStillAvailableAssignmentIds
+  , getLessonQueue
+  , lessonOrder
+  , getStillInLessonQueue
+  , startAssignment
+  , startBody
   , PagedEnvelope(..)
 
   , SubjectType(..)
@@ -266,14 +271,25 @@ runApiWith mode action = case mode of
 --------------------------------------------------------------------------------
 
 data User = User
-  { userUsername   :: Text
-  , userLevel      :: Int
-  , userProfileUrl :: Text
+  { userUsername         :: Text
+  , userLevel            :: Int
+  , userProfileUrl       :: Text
+  , userLessonsBatchSize :: Maybe Int
+    -- ^ The user's own lesson batch size, set on WaniKani
+    -- (@preferences.lessons_batch_size@).
+  , userMaxLevelGranted  :: Int
+    -- ^ The highest level the subscription gives access to
+    -- (@subscription.max_level_granted@): 3 on a free account, 60 otherwise.
+    -- WaniKani refuses lessons above it.
   } deriving (Show, Eq)
 
 instance FromJSON User where
-  parseJSON = withObject "User" $ \o ->
+  parseJSON = withObject "User" $ \o -> do
+    prefs <- o .:? "preferences"
+    sub   <- o .:? "subscription"
     User <$> o .: "username" <*> o .: "level" <*> o .: "profile_url"
+         <*> maybe (pure Nothing) (.:? "lessons_batch_size") prefs
+         <*> maybe (pure 60) (\x -> x .:? "max_level_granted" .!= 60) sub
 
 newtype UserEnvelope = UserEnvelope { ueData :: User } deriving (Show, Eq)
 
@@ -297,6 +313,8 @@ getUser token = runApi $ do
 
 data Summary = Summary
   { summaryReviews :: [ReviewBucket]
+  , summaryLessons :: [SubjectId]
+    -- ^ The subjects available for lessons now.
   } deriving (Show, Eq)
 
 data ReviewBucket = ReviewBucket
@@ -310,9 +328,12 @@ instance FromJSON SummaryEnvelope where
   parseJSON = withObject "SummaryEnvelope" $ \o ->
     SummaryEnvelope <$> o .: "data"
 
+-- @lessons@ has the same shape as @reviews@: a list of buckets by time.
+-- Everything in it is available now, so the buckets are simply joined.
 instance FromJSON Summary where
-  parseJSON = withObject "Summary" $ \o ->
-    Summary <$> o .: "reviews"
+  parseJSON = withObject "Summary" $ \o -> do
+    lessons <- o .:? "lessons" .!= []
+    Summary <$> o .: "reviews" <*> pure (concatMap rbSubjectIds lessons)
 
 instance FromJSON ReviewBucket where
   parseJSON = withObject "ReviewBucket" $ \o -> do
@@ -428,6 +449,7 @@ data AssignmentData = AssignmentData
   { adId       :: AssignmentId
   , adSubject  :: SubjectId
   , adSrsStage :: Int
+  , adLevel    :: Int
   } deriving (Show)
 
 -- | A WaniKani "collection" response: the requested page of @data@, plus
@@ -458,10 +480,11 @@ instance FromJSON AssignmentData where
     d     <- o .: "data"
     s     <- d .: "subject_id"
     stage <- d .: "srs_stage"
-    pure (AssignmentData i s stage)
+    level <- d .:? "level" .!= 0
+    pure (AssignmentData i s stage level)
 
 toAssignment :: AssignmentData -> Assignment
-toAssignment (AssignmentData i s stage) =
+toAssignment (AssignmentData i s stage _) =
   Assignment i s (srsStageFromInt stage)
 
 getAvailableAssignments :: String -> UTCTime -> Int -> IO [Assignment]
@@ -543,6 +566,71 @@ getStillAvailableAssignmentIds token now ids = do
         pure (map toAssignment (peData (responseBody resp :: PagedEnvelope AssignmentData)))
   results <- mapM fetchAssignmentIdsChunk (chunkN 100 ids)
   pure (Set.fromList (map asId (concat results)))
+
+-- | Everything waiting in the lesson queue, each with its level.
+--
+-- All of it, not a batch: which items come first depends on their
+-- subjects' @lesson_position@ as well as their level, and that is only known
+-- once the subjects are fetched (see 'lessonOrder').
+getLessonQueue :: String -> IO [(Assignment, Int)]
+getLessonQueue token = do
+  firstPage <- runApi $ do
+    resp <- req
+      GET
+      (https "api.wanikani.com" /: "v2" /: "assignments")
+      NoReqBody
+      jsonResponse
+      ( "immediately_available_for_lessons" =: True
+     <> "hidden"                            =: False
+     <> apiOpts token )
+    pure (responseBody resp :: PagedEnvelope AssignmentData)
+  as <- collectPages token maxBound firstPage
+  pure [ (toAssignment a, adLevel a) | a <- as ]
+
+-- | The order WaniKani gives lessons in: by level, then by the subject's
+-- place among its level's lessons. (Its @lessons_presentation_order@
+-- preference is deprecated and always says this.)
+lessonOrder :: [Subject] -> [Subject]
+lessonOrder = sortOn (\s -> (subjLevel s, subjLessonPosition s, subjId s))
+
+-- | Which of these assignments are still waiting in the lesson queue. Asked
+-- by the delivery after a start was rejected, to tell "already started" from
+-- a real refusal; it handles a failure here itself.
+getStillInLessonQueue :: String -> [AssignmentId] -> IO (Set AssignmentId)
+getStillInLessonQueue _ [] = pure Set.empty
+getStillInLessonQueue token ids = do
+  let fetchChunkIds idsChunk = runApiWith Once $ do
+        let idsParam = T.intercalate "," (map (T.pack . show . unAssignmentId) idsChunk)
+        resp <- req
+          GET
+          (https "api.wanikani.com" /: "v2" /: "assignments")
+          NoReqBody
+          jsonResponse
+          ( "ids"                               =: idsParam
+         <> "immediately_available_for_lessons" =: True
+         <> apiOpts token )
+        pure (map toAssignment (peData (responseBody resp :: PagedEnvelope AssignmentData)))
+  results <- mapM fetchChunkIds (chunkN 100 ids)
+  pure (Set.fromList (map asId (concat results)))
+
+-- | The PUT body for starting an assignment. Like 'reviewBody', a start made
+-- right away names no time and lets WaniKani stamp it.
+startBody :: Maybe UTCTime -> Value
+startBody startedAt =
+  object [ "assignment" .= object [ "started_at" .= iso8601Show t | Just t <- [startedAt] ] ]
+
+-- | Move an assignment from the lesson queue into reviews: the lesson is
+-- done. One attempt; the delivery is its retry policy.
+startAssignment :: String -> AssignmentId -> Maybe UTCTime -> IO ()
+startAssignment token assignmentId startedAt =
+  runApiWith Once $ do
+    _ <- req
+      PUT
+      (https "api.wanikani.com" /: "v2" /: "assignments" /: T.pack (show (unAssignmentId assignmentId)) /: "start")
+      (ReqBodyJson (startBody startedAt))
+      ignoreResponse
+      (apiOpts token)
+    pure ()
 
 --------------------------------------------------------------------------------
 -- Spaced repetition system (the stage ladder itself)
@@ -752,7 +840,22 @@ data Subject = Subject
   , subjComponentIds     :: [SubjectId]  -- radicals for kanji; kanji for vocab
   , subjAmalgamationIds  :: [SubjectId]  -- vocab for kanji; kanji for radical
   , subjVisuallySimilarIds :: [SubjectId] -- visually similar kanji (kanji only)
+  , subjMeaningHint      :: Maybe Text
+  , subjReadingHint      :: Maybe Text
+    -- ^ The extra hints shown with a mnemonic in lessons (kanji only).
+  , subjContextSentences :: [(Text, Text)]
+    -- ^ Example sentences, Japanese and English (vocabulary only).
+  , subjPartsOfSpeech    :: [Text]
+  , subjLessonPosition   :: Int
+    -- ^ Where WaniKani puts the subject among the lessons of its level.
   } deriving (Show, Eq)
+
+-- | A context sentence: @{"ja": ..., "en": ...}@.
+newtype ContextSentence = ContextSentence (Text, Text)
+
+instance FromJSON ContextSentence where
+  parseJSON = withObject "ContextSentence" $ \o ->
+    curry ContextSentence <$> o .: "ja" <*> o .: "en"
 
 newtype PronAudio = PronAudio { paUrl :: Text }
 
@@ -804,6 +907,11 @@ instance FromJSON Subject where
     simIds   <- case st of
       Kanji -> fromMaybe [] <$> (d .:? "visually_similar_subject_ids")
       _     -> pure []
+    meaningHint <- d .:? "meaning_hint"
+    readingHint <- d .:? "reading_hint"
+    sentences   <- d .:? "context_sentences" .!= []
+    speech      <- d .:? "parts_of_speech" .!= []
+    position    <- d .:? "lesson_position" .!= 0
 
     pure Subject
       { subjId              = sid
@@ -822,6 +930,11 @@ instance FromJSON Subject where
       , subjComponentIds    = compIds
       , subjAmalgamationIds = amalgIds
       , subjVisuallySimilarIds = simIds
+      , subjMeaningHint      = meaningHint
+      , subjReadingHint      = readingHint
+      , subjContextSentences = [ p | ContextSentence p <- sentences ]
+      , subjPartsOfSpeech    = speech
+      , subjLessonPosition   = position
       }
 
 parseSubjectType :: Text -> Parser SubjectType

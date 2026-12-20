@@ -33,6 +33,11 @@ subject = Api.Subject
   , Api.subjAuxBlacklist = []
   , Api.subjUserSynonyms = []
   , Api.subjStudyMaterialId = Nothing
+  , Api.subjMeaningHint = Nothing
+  , Api.subjReadingHint = Nothing
+  , Api.subjContextSentences = []
+  , Api.subjPartsOfSpeech = []
+  , Api.subjLessonPosition = 0
   }
 
 spec :: Spec

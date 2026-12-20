@@ -8,11 +8,13 @@ import Control.Exception
   , bracket, throwIO, toException, try )
 import Data.Aeson (ToJSON, Value(..), decode, encode)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
 import Data.ByteString.Lazy (ByteString)
 import Data.Char (isDigit)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Data.Time (UTCTime(..), addUTCTime, fromGregorian, getCurrentTime, secondsToDiffTime)
 import qualified Network.HTTP.Client as HC
 import qualified Network.HTTP.Client.Internal as HCI
@@ -496,6 +498,71 @@ apiSpec = describe "Api JSON parsing" $ do
 
     it "has no reading mnemonic" $
       fmap Api.subjReadingMnemonic (decode validJson) `shouldBe` Just Nothing
+
+  describe "Subject (what lessons show)" $ do
+    let vocabJson = BL.fromStrict (TE.encodeUtf8 (T.concat
+          [ "{\"id\":2467,\"object\":\"vocabulary\",\"data\":{"
+          , "\"level\":1,\"characters\":\"一つ\",\"lesson_position\":44,"
+          , "\"meanings\":[{\"meaning\":\"One Thing\",\"primary\":true,\"accepted_answer\":true}],"
+          , "\"readings\":[{\"reading\":\"ひとつ\",\"primary\":true,\"accepted_answer\":true}],"
+          , "\"parts_of_speech\":[\"numeral\",\"noun\"],"
+          , "\"context_sentences\":[{\"en\":\"Let's meet up once.\",\"ja\":\"一つ会いましょう。\"}],"
+          , "\"component_subject_ids\":[440]}}" ]))
+        kanjiJson = BL.fromStrict (TE.encodeUtf8 (T.concat
+          [ "{\"id\":440,\"object\":\"kanji\",\"data\":{"
+          , "\"level\":1,\"characters\":\"一\",\"lesson_position\":26,"
+          , "\"meanings\":[{\"meaning\":\"One\",\"primary\":true,\"accepted_answer\":true}],"
+          , "\"readings\":[{\"reading\":\"いち\",\"primary\":true,\"accepted_answer\":true}],"
+          , "\"meaning_hint\":\"Think of the number one.\",\"reading_hint\":\"Itchy.\"}}" ]))
+        vocab = decode vocabJson :: Maybe Api.Subject
+        kanji = decode kanjiJson :: Maybe Api.Subject
+    it "reads the example sentences, Japanese first" $
+      fmap Api.subjContextSentences vocab `shouldBe` Just [("一つ会いましょう。", "Let's meet up once.")]
+    it "reads the parts of speech" $
+      fmap Api.subjPartsOfSpeech vocab `shouldBe` Just ["numeral", "noun"]
+    it "reads where the subject comes among its level's lessons" $
+      fmap Api.subjLessonPosition vocab `shouldBe` Just 44
+    it "reads a kanji's hints" $
+      fmap (\k -> (Api.subjMeaningHint k, Api.subjReadingHint k)) kanji
+        `shouldBe` Just (Just "Think of the number one.", Just "Itchy.")
+    it "does without all of them, as subjects of other kinds come" $
+      fmap (\k -> (Api.subjContextSentences k, Api.subjPartsOfSpeech k, Api.subjLessonPosition k)) kanji
+        `shouldBe` Just ([], [], 26)
+
+  describe "lessonOrder" $ do
+    let subj n lvl pos = (unsafeSubject n) { Api.subjLevel = lvl, Api.subjLessonPosition = pos }
+        ids = map (\s -> Api.unSubjectId (Api.subjId s))
+    it "puts lower levels first, then WaniKani's own position within the level" $
+      ids (Api.lessonOrder [subj 1 3 0, subj 2 2 5, subj 3 2 1, subj 4 3 0])
+        `shouldBe` [3, 2, 1, 4]
+
+  describe "User (lesson settings)" $ do
+    let full = "{\"username\":\"bob\",\"level\":5,\"profile_url\":\"x\",\
+               \\"preferences\":{\"lessons_batch_size\":7},\
+               \\"subscription\":{\"max_level_granted\":3}}"
+        bare = "{\"username\":\"bob\",\"level\":5,\"profile_url\":\"x\"}"
+    it "reads the lesson batch size set on WaniKani" $
+      fmap Api.userLessonsBatchSize (decode full :: Maybe Api.User) `shouldBe` Just (Just 7)
+    it "reads the highest level the subscription grants" $
+      fmap Api.userMaxLevelGranted (decode full :: Maybe Api.User) `shouldBe` Just 3
+    it "does without both" $
+      fmap (\u -> (Api.userLessonsBatchSize u, Api.userMaxLevelGranted u)) (decode bare :: Maybe Api.User)
+        `shouldBe` Just (Nothing, 60)
+
+  describe "Summary (lessons)" $ do
+    let json = "{\"lessons\":[{\"available_at\":\"2026-12-20T10:00:00.000000Z\",\"subject_ids\":[1,2]}],\
+               \\"reviews\":[]}"
+    it "reads the subjects waiting for lessons" $
+      fmap Api.summaryLessons (decode json :: Maybe Api.Summary) `shouldBe` Just [Api.SubjectId 1, Api.SubjectId 2]
+    it "does without them" $
+      fmap Api.summaryLessons (decode "{\"reviews\":[]}" :: Maybe Api.Summary) `shouldBe` Just []
+
+  describe "startBody" $ do
+    let at = UTCTime (fromGregorian 2026 12 20) (secondsToDiffTime 3600)
+    it "names no time for a start made right away" $
+      encode (Api.startBody Nothing) `shouldBe` "{\"assignment\":{}}"
+    it "names the time when one is given" $
+      encode (Api.startBody (Just at)) `shouldBe` "{\"assignment\":{\"started_at\":\"2026-12-20T01:00:00Z\"}}"
 
   describe "Subject (unknown type)" $ do
     it "fails to parse unknown object type" $
@@ -1084,3 +1151,15 @@ reviewSubmissionSpec = describe "review submission" $ do
       Outbox.decodeOutbox "{not json" `shouldBe` Nothing
       Outbox.decodeOutbox "{\"assignment_id\":42}" `shouldBe` Nothing
 
+
+-- | A kanji subject with this id and nothing else of interest.
+unsafeSubject :: Int -> Api.Subject
+unsafeSubject n = Api.Subject
+  { Api.subjId = Api.SubjectId n, Api.subjType = Api.Kanji, Api.subjLevel = 1
+  , Api.subjChars = Nothing, Api.subjMeanings = [], Api.subjAuxWhitelist = []
+  , Api.subjAuxBlacklist = [], Api.subjUserSynonyms = [], Api.subjStudyMaterialId = Nothing
+  , Api.subjReadings = [], Api.subjAudioUrls = [], Api.subjMeaningMnemonic = Nothing
+  , Api.subjReadingMnemonic = Nothing, Api.subjComponentIds = [], Api.subjAmalgamationIds = []
+  , Api.subjVisuallySimilarIds = [], Api.subjMeaningHint = Nothing, Api.subjReadingHint = Nothing
+  , Api.subjContextSentences = [], Api.subjPartsOfSpeech = [], Api.subjLessonPosition = 0
+  }
