@@ -5,10 +5,12 @@ module SrsSpec (spec) where
 import Test.Hspec
 
 import qualified Api
+import qualified Forecast
 import qualified Srs
 
 import qualified Data.Map.Strict as M
-import Data.Time (UTCTime(..), fromGregorian, secondsToDiffTime)
+import Data.List (isInfixOf, isPrefixOf)
+import Data.Time (UTCTime(..), addUTCTime, fromGregorian, secondsToDiffTime)
 
 -- | WaniKani's own stage ladder, as the API reports it: eight reviewed
 -- stages, passing at Guru 1, burning at 9.
@@ -181,3 +183,40 @@ spec = describe "Srs" $ do
       let model = Srs.uniformModel wkSystem 0.2
           worst = Srs.pjReviewsPerItem (Srs.project wkSystem (Srs.scaleFailure 1000 model))
       Srs.failureScaleFor wkSystem model (2 * worst) `shouldBe` Nothing
+
+  -- The report is a pure function now: the command prints it and the
+  -- Forecast screen shows it. These pin what it says on a small account.
+  describe "Forecast.forecastReport" $ do
+    let items = [ burnedItem n 10 1 1 True | n <- [1 .. 20] ]
+              ++ [ liveItem n 3 4 1 True | n <- [21 .. 30] ]
+        prog  = map fst items
+        stats = map snd items
+        now   = addUTCTime (5 * 86400) at
+        report p = Forecast.forecastReport p wkSystem now prog stats
+        line p prefix = filter (prefix `isPrefixOf`) (report p)
+        params = Forecast.defaultParams
+
+    it "starts with what it measured" $
+      take 1 (report params) `shouldBe` ["Measured from your own record: 30 items studied, 20 of them burned."]
+    it "reports what a burned item cost" $
+      line params "  reviews per item" `shouldBe` ["  reviews per item             10.0   (median 10; the gap is the leech tail)"]
+    it "takes the measured pace when none is given" $
+      Forecast.measuredPace params now prog `shouldBe` 1.0
+    it "says where the pace came from" $
+      line params "At 1 lessons/day (your own pace" `shouldSatisfy` (not . null)
+    it "uses the pace it is given instead" $ do
+      line params { Forecast.fpLessons = Just 12 } "At 12 lessons/day, that settles at" `shouldSatisfy` (not . null)
+    it "scales the daily load with the pace" $ do
+      let perDay n = line params { Forecast.fpLessons = Just n } "  reviews per day"
+      perDay 10 `shouldBe` ["  reviews per day               100"]
+      perDay 20 `shouldBe` ["  reviews per day               200"]
+    it "answers a review budget only when asked" $ do
+      any ("To hold" `isPrefixOf`) (report params) `shouldBe` False
+      any ("To hold 50 reviews/day instead" `isPrefixOf`) (report params { Forecast.fpBudget = Just 50 })
+        `shouldBe` True
+    it "has nothing to say about an account with no history" $
+      Forecast.forecastReport params wkSystem now [] []
+        `shouldBe` ["Nothing to measure yet -- do some reviews and try again."]
+    it "keeps line breaks out of its lines" $
+      filter ("\n" `isInfixOf`) (report params { Forecast.fpBudget = Just 50 }) `shouldBe` []
+

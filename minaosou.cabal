@@ -46,6 +46,7 @@ library
         Api
       , Cli
       , Config
+      , Forecast
       , ForecastCache
       , History
       , JsonStore
@@ -68,6 +69,7 @@ library
         base >=4.16 && <5
       , aeson
       , async
+      , transformers
       , stm
       , bytestring
       , text
