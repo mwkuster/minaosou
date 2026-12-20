@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 cabal build
-cabal run minaosou            # starts a study session (default)
+cabal run minaosou            # opens Home (default)
 cabal run minaosou -- --help
 cabal run minaosou -- whoami
 cabal run minaosou -- reviews
@@ -23,11 +23,11 @@ token=<your-api-token>
 batch_size=10
 requeue_after=7
 audio_player=mpv --really-quiet
-submit_as_you_go=false
+submit_as_you_go=true
 lesson_batch_size=5
 ```
 
-`submit_as_you_go` (also `study --submit-as-you-go`) sends each review as its item is completed instead of at the end of the batch; see "Review delivery" below.
+`submit_as_you_go` (default **true** since 2.0; `study --submit-as-you-go` forces it on) sends each review as its item is completed instead of at the end of the batch; see "Review delivery" below.
 
 `audio_player` is optional. If set, Ctrl-p plays the WaniKani pronunciation audio during reading questions (vocabulary only). The URL is appended as the last argument to the command.
 
@@ -35,21 +35,23 @@ Run tests: `cabal test`
 
 ## Architecture
 
-This is a WaniKani (kanji/vocabulary SRS) CLI+TUI app. The study flow:
-1. `Main.hs` parses args, loads config, resolves token, dispatches
-2. For `study`: `Study.runReviews` fetches available assignments → subject details → runs the interactive TUI on the batch → submits results back to WaniKani → goes round again
+This is a WaniKani (kanji/vocabulary SRS) CLI+TUI app. The flow:
+1. `Main.hs` parses args, loads config, resolves token, dispatches. Plain-text commands (`whoami`, `reviews`, `leeches`, `forecast`, `init`) print and exit.
+2. Everything interactive is one brick application, `App.runApp`: bare `minaosou` starts on Home; `study`, `lessons` and `leeches --study` start straight in a session (and leaving it ends the program). See "Application" below.
 
 The package is a **library** (`src/`, everything but the entry point) plus a thin executable (`app/Main.hs`) and a test suite, both of which depend on the library. A new module goes in the library's `exposed-modules`, once.
 
 ### Modules
 
+- **`App.hs`** / **`App/State.hs`** — The application: the screen stack, Home, Schedule, Forecast and Settings screens, and running sessions inside it. `App.State` is the pure part (Home's entries and counts, the settings form, the key tables), tested in `test/AppSpec.hs`.
+- **`Forecast.hs`** — `forecastReport`, a pure function from the measurements to the lines of the forecast, shared by `minaosou forecast` and the Forecast screen; `loadForecast` fetches through `ForecastCache`.
 - **`Api.hs`** — WaniKani REST API client (`req` library). Fetches users, summaries, assignments, subjects; submits reviews. Subjects are batch-fetched in chunks of 100.
 - **`Cli.hs`** — `optparse-applicative` command/option definitions (`WhoAmI`, `Reviews`, `Study`, `Lessons`, `Leeches`, `Forecast`, `Init`).
 - **`Config.hs`** — Simple key=value config file parser for `~/.config/minaosou/config`.
 - **`ForecastCache.hs`** — Local cache of the two bulk collections `forecast` reads, with `updated_after` incremental refresh. See "Forecasting" below.
 - **`Srs.hs`** — Pure workload model behind `minaosou forecast`: the SRS ladder as an absorbing Markov chain. See "Forecasting" below.
 - **`Outbox.hs`** — The on-disk outbox (`pending_reviews.json`): entries with a kind (only reviews so far), read one entry at a time, and the timestamp rule for a retry.
-- **`Study.hs`** — The flows around the TUI: settings, `Env`, fetching a batch, submitting it, recording it; shared by reviews, lessons and leech practice. What differs between reviews and lessons when handing over is a `Flow` (outbox kind, entry builder, wording, "is there more").
+- **`Study.hs`** — What a session needs from outside the TUI: settings, `Env` (which also caches every subject fetched in the run), `prepare` for each `Activity` (fetching a batch into a `Prepared`), submitting, recording; shared by reviews, lessons and leech practice. What differs between reviews and lessons when handing over is a `Flow` (outbox kind, entry builder, wording, "is there more").
 - **`SubmitWorker.hs`** — Background delivery of reviews: outbox, retry/backoff, 422 handling. The only writer of the outbox. See "Review delivery" below.
 - **`Romaji.hs`** — Romaji→hiragana converter (longest-match-first lookup table). Handles consonant doubling, palatalized sounds, etc. Used by `Tui.normReading`.
 - **`Tui.hs`** — `brick`-based interactive study session; `runStudyTui :: StudyConfig -> SessionData -> SessionIO -> IO SessionOutcome`. The state and all its logic are in `Tui.State` (pure, tested), key handling in `Tui.Event`, rendering in `Tui.Draw`. See "Session state" below.
@@ -63,7 +65,18 @@ The package is a **library** (`src/`, everything but the entry point) plus a thi
 - `Ctrl-v` — show review schedule overlay (next 24h); ↑↓/j/k to scroll, Ctrl-v/Esc to close
 - `Ctrl-p` — play pronunciation audio (vocabulary, requires `audio_player` in config)
 - `Ctrl-s` — on the Done screen, submit the batch to WaniKani; anywhere else (and on the Done screen once submitted), retry unsent reviews now
-- `Esc`/`Ctrl-q` — quit
+- `Esc` — leave the session (back to Home); `Ctrl-q` — quit the program
+
+### Application (`App`)
+
+State is `Top`: a stack of `App.State.Screen`s (Home, Loading, Schedule, Forecast, Settings, Notice) plus, when one runs, a session (`Run`) on top of it. Esc pops (`back`); an empty stack ends the program, which is how the shortcut commands end when their session is left.
+
+- **Sessions are run, not owned.** `inSession` runs a `Tui` handler on the session's state with `nestEventM`, then looks at `stLeave`: the session only says how it was left (`Back | NextBatch | QuitApp`); the app calls the batch's `pFinish` (leech history, practice bookkeeping) and moves on. Never `halt` inside `Tui` — that would end the whole app.
+- **Background work comes back as events.** `Study.prepare` (fetching a batch), Home's counts, the schedule and the forecast run in forked threads and post `Event`s. A batch result carries the request id (`tPending`) and a session's events its run id, and are dropped when they no longer match — so Esc on a loading screen is safe and a late submit result cannot reach the next session.
+- **One worker per run.** `Study.withDelivery` wraps the whole app, so reviews and lesson starts keep going out across screens, and the farewell runs once, on exit. The ticker posts `Ticked`; the app polls the worker for the status row and forwards a `Tui.Tick` to the running session.
+- **Home refreshes its counts when returned to** (`back`/`afterSession` → `loadHome`), not on a timer — decided with the user.
+- **Settings** writes each change at once with `Config.saveConfigValues` (keeps comments and unknown keys, 0600) and rebuilds the run's `Study.Settings`. The token is not on the screen.
+- **Keys:** screens without text entry use plain letters; `App.State.keysFor` is the one table per screen that both the hint line and `?` are drawn from. Sessions keep their Ctrl-chords.
 
 ### Session timer
 

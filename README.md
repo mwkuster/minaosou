@@ -1,6 +1,24 @@
 # minaosou
 
-A terminal client for [WaniKani](https://www.wanikani.com/) — do your kanji and vocabulary SRS reviews without leaving the command line.
+A terminal client for [WaniKani](https://www.wanikani.com/) — do your kanji and vocabulary reviews and lessons without leaving the command line.
+
+Run `minaosou` and it opens on Home:
+
+```
+┌──────────────────────────────── minaosou ────────────────────────────────┐
+│ yourname · level 46                                                      │
+│                                                                          │
+│ ▸ r  Reviews           14 due now   next: 2 at 15:07                     │
+│   l  Lessons           39 waiting                                        │
+│   p  Leech practice    12 leeches                                        │
+│   s  Schedule          the next 24 hours                                 │
+│   f  Forecast          your daily load at a lesson pace                  │
+│   c  Settings          batch sizes, audio, sending                       │
+└──────────────────────────────────────────────────────────────────────────┘
+  r=reviews  l=lessons  p=leech practice  s=review schedule  ?=all keys
+```
+
+A review session looks like this:
 
 ```
                                                                                              ⏱ 12:34
@@ -13,7 +31,7 @@ A terminal client for [WaniKani](https://www.wanikani.com/) — do your kanji an
 │                              │ │  └───────────────────────────────────────────────────────────┘  │
 │                              │ │                                                                  │
 │ remaining: 3                 │ │  Enter=submit  Ctrl-o=override  Ctrl-r=requeue                  │
-└──────────────────────────────┘ │  Ctrl-a=all info  Ctrl-u=user  Ctrl-v=reviews  Esc=quit         │
+└──────────────────────────────┘ │  Ctrl-a=all info  Ctrl-u=user  Ctrl-v=reviews  Esc=back         │
                                  └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -110,15 +128,15 @@ submit_as_you_go=false
 | `audio_player` | — | Command to play audio; URL appended as last argument |
 | `audio_autoplay` | false | Auto-play a vocabulary reading's audio the first time it comes up each session |
 | `lesson_batch_size` | your WaniKani setting | Lessons per batch in `minaosou lessons` |
-| `submit_as_you_go` | false | Send each review to WaniKani as soon as its item is completed, instead of all of them at the end of the batch. See [Submitting as you go](#submitting-as-you-go). Also `minaosou study --submit-as-you-go` for a single run |
+| `submit_as_you_go` | true | Send each review to WaniKani as soon as its item is completed, instead of all of them at the end of the batch. See [Submitting as you go](#submitting-as-you-go). Also `minaosou study --submit-as-you-go` for a single run |
 
 The token can also be supplied via the `WANIKANI_API_TOKEN` environment variable or the `--token` flag. Priority: `--token` > env var > config file.
 
 ## Usage
 
 ```
-minaosou                        # start a review session (default)
-minaosou study --batch-size 20  # session with a custom batch size
+minaosou                        # open Home: everything below, in one place
+minaosou study --batch-size 20  # straight into a review session, with a custom batch size
 minaosou lessons                # learn the next items WaniKani has waiting
 minaosou lessons --count 3      # … three at a time
 minaosou whoami                 # show account info
@@ -201,14 +219,32 @@ The outbox file is read one entry at a time. An entry written by a newer version
 
 ### Submitting as you go
 
-By default nothing is sent until you press `Ctrl-s` on the Done screen, and quitting before that discards the whole batch. With `submit_as_you_go=true` (or `minaosou study --submit-as-you-go`), each review is sent the moment its item is completed — both questions answered correctly — and the Done screen comes up with the results already in, with nothing to confirm.
+Each review is sent the moment its item is completed — both questions answered correctly — and the Done screen comes up with the results already in, with nothing to confirm. This is the default since 2.0. With `submit_as_you_go=false`, nothing is sent until you press `Ctrl-s` on the Done screen, and leaving the session before that discards the batch.
 
-Two things change with it:
+What sending as you go gives you:
 
 - **Quitting mid-session keeps what you finished.** Completed items are recorded on WaniKani; only items you had not finished (say, meaning answered but reading still open) come back next time.
 - **A large batch no longer waits on the rate limit at the end.** WaniKani takes one review per request and 60 requests a minute, so submitting 80 reviews at once has to pause for most of a minute. Sent as you answer them, they never pile up.
 
 ## TUI keybindings
+
+### Home and the other screens
+
+Screens where nothing is typed use plain keys. `?` on any of them lists its keys.
+
+| Key | Action |
+|---|---|
+| `r` `l` `p` `s` `f` `c` | Open Reviews, Lessons, Leech practice, Schedule, Forecast, Settings (on Home) |
+| `↑` / `↓` / `j` / `k`, `Enter` | Choose an entry / a setting, and open or change it |
+| `←` / `→` (Forecast) | One lesson a day fewer / more; `0` goes back to your measured pace |
+| `d` (Settings) | Back to the default for the selected setting |
+| `Esc` / `q` | Back one level (quit on Home) |
+| `?` | Keys of this screen |
+| `Ctrl-q` | Quit, from anywhere |
+
+Settings are written to the config file the moment you change them, and the run takes them on at once. Home refreshes its counts each time you come back to it.
+
+In a session, `Esc` goes back to Home (or ends the program, when the session was started with `minaosou study`, `lessons` or `leeches --study`); `Ctrl-n` on the Done screen goes straight on to the next batch.
 
 ### During a review
 
@@ -222,7 +258,8 @@ Two things change with it:
 | `Ctrl-u` | User info overlay |
 | `Ctrl-v` | Review schedule overlay |
 | `Ctrl-s` | Retry sending unsent reviews now, instead of waiting for the next automatic attempt |
-| `Esc` / `Ctrl-q` | Quit |
+| `Esc` | Leave the session (back to Home) |
+| `Ctrl-q` | Quit |
 
 ### Lesson cards
 
@@ -233,7 +270,7 @@ Two things change with it:
 | `n` / `b` | Next item / back to the start of this one (again: the one before) |
 | `p` | Play pronunciation audio |
 | `↑` / `↓` / `j` / `k` | Scroll |
-| `Esc` / `q` | Quit (nothing has been started yet) |
+| `Esc` / `q` | Leave the lesson (nothing has been started yet) |
 
 ### Wrong-answer screen
 
@@ -259,7 +296,8 @@ Two things change with it:
 | `Ctrl-s` | Submit batch results to WaniKani (just "finish" in `leeches --study`, never submitted). Once submitted — or with `submit_as_you_go`, where that happens by itself — retry any unsent reviews now |
 | `Ctrl-n` | Start next batch (if more reviews are available) |
 | `↑↓` / `j` / `k` | Scroll submission details |
-| `Esc` / `Ctrl-q` | Quit |
+| `Esc` | Back to Home |
+| `Ctrl-q` | Quit |
 
 ## License
 

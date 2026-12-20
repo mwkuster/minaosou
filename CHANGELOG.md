@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* **A home screen.** `minaosou` on its own now opens Home: Reviews, Lessons, Leech practice, Schedule, Forecast and Settings, each showing what is waiting. Every entry opens a screen, `Esc` goes back one level, `Ctrl-q` quits from anywhere, and `?` lists a screen's keys. Home refreshes its counts each time you come back to it. `minaosou study`, `lessons` and `leeches --study` still start straight in a session, and the plain-text commands (`reviews`, `leeches`, `forecast`, `whoami`) are unchanged.
+* **Reviews are sent as you complete them, by default.** Leaving a session now takes you back to Home rather than out of the program, and that is only safe when what you answered is already on its way. `submit_as_you_go=false` keeps the old end-of-batch behaviour.
+* **The forecast as a screen.** The Forecast screen shows the same report as `minaosou forecast`, and the arrow keys change the lesson pace it is worked out for, so you can see the daily load move.
+* **Settings as a screen.** Batch sizes, requeue distance, audio and sending can be changed in place; each change is written to the config file at once, keeping its comments and any keys minaosou does not know. Writing the file also makes it readable by you alone.
+* Subjects are fetched once per run rather than again for every batch.
+
 * **Lessons.** `minaosou lessons` teaches the items WaniKani proposes next, in its own order: each on a card you page through (composition, meaning, reading, examples), then a quiz on the batch. An item is started on WaniKani as soon as you have answered it right, through the same outbox as reviews, so nothing learned is lost to a dropped connection. Mistakes in a lesson quiz cost nothing and are not tracked as leeches. The batch size is your WaniKani setting unless `lesson_batch_size` or `--count` says otherwise.
 
 ## 1.4.0 -- 2026-12-20

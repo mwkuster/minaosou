@@ -172,15 +172,15 @@ drawMain st
                     Confirming ->
                       hintBox ["y/Enter=confirm", "n/Esc=cancel"]
                     InFlight{} ->
-                      hintBox ["please wait…", "Esc=quit (unsent reviews are saved and sent next run)"]
+                      hintBox ["please wait…", "Esc=back (unsent items are saved and keep going out)"]
                     Settled _ ->
-                      hintBox $ ["Esc=quit", "Ctrl-u=user", "Ctrl-v=reviews"] ++
+                      hintBox $ ["Esc=back", "Ctrl-u=user", "Ctrl-v=reviews"] ++
                         [ "Ctrl-s=retry sending now" | unsent ] ++
                         [ "Ctrl-n=next batch" | hasNextBatch st ] ++
                         [ "↑↓/j/k=scroll" | not (null (shownDetails st)) ]
                     _ -> hintBox $
                            [ if isPractice (stKind st) then "Ctrl-s=finish" else "Ctrl-s=submit to WaniKani"
-                           , "Esc=quit", "Ctrl-u=user", "Ctrl-v=reviews"
+                           , "Esc=back", "Ctrl-u=user", "Ctrl-v=reviews"
                            ]
             in vBox
                  ( [ withAttr (attrName "ok") $ str "Session finished."
@@ -525,7 +525,7 @@ drawTeachCard t st =
           , padTop (Pad 1) $ hintBox $
               [ "→/Enter=next", "←=back", "n=next item", "b=previous item" ]
               ++ [ "p=play audio" | not (null (Api.subjAudioUrls subj)), stAudioPlayer st /= Nothing ]
-              ++ [ "↑↓=scroll", "Esc=quit" ]
+              ++ [ "↑↓=scroll", "Esc=back" ]
           ]
   where
     subj     = teachSubject t
@@ -732,5 +732,5 @@ normalHintWidget q st =
     _ ->
       hintBox $
         [ "Enter=submit", "Ctrl-o=override", "Ctrl-r=requeue"
-        , "Ctrl-a=all info", "Ctrl-u=user", "Ctrl-v=reviews", "Esc=quit"
+        , "Ctrl-a=all info", "Ctrl-u=user", "Ctrl-v=reviews", "Esc=back"
         ] ++ [ "Ctrl-p=play audio" | hasAudio q st ]
