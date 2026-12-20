@@ -528,7 +528,9 @@ spec = do
 
     describe "what the session reports back" $ do
       it "says whether the next batch was asked for" $
-        Tui.soWantsMore (Tui.sessionOutcome finished { Tui.stWantsMore = True }) `shouldBe` True
+        Tui.soExit (Tui.sessionOutcome finished { Tui.stLeave = Just Tui.NextBatch }) `shouldBe` Tui.NextBatch
+      it "counts a session nobody said how to leave as left by going back" $
+        Tui.soExit (Tui.sessionOutcome finished) `shouldBe` Tui.Back
       it "carries the misses of a submitted batch" $
         Tui.soWrongCounts (Tui.sessionOutcome (settled result finished)) `shouldBe` Just [(sid 1, 1, 0)]
       it "carries nothing for a batch that was abandoned" $

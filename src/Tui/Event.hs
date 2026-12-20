@@ -14,7 +14,6 @@ import Tui.State
 import Util (shortErr)
 
 import Brick
-import Brick.BChan (BChan, writeBChan)
 import qualified Graphics.Vty as V
 
 import Control.Concurrent (forkIO)
@@ -28,13 +27,15 @@ import qualified Data.Text as T
 import System.Process (spawnProcess)
 import System.Random (randomRIO)
 
--- | What the handlers need besides the state: the session's actions, and the
--- channel a background action reports back on. One value passed to all of
--- them, where there used to be four callbacks in a fixed order and the
--- channel kept in the state.
+-- | What the handlers need besides the state: the session's actions, and
+-- how a background action reports back. One value passed to all of them,
+-- where there used to be four callbacks in a fixed order and the channel
+-- kept in the state.
 data SessionEnv = SessionEnv
   { envIO   :: SessionIO
-  , envChan :: BChan AppEvent
+  , envPost :: AppEvent -> IO ()
+    -- ^ Deliver an event to this session. Whoever runs the session decides
+    -- how; an event for a session that has since been left goes nowhere.
   }
 
 envSync :: SessionEnv -> SyncHooks
@@ -94,15 +95,17 @@ resetMainScroll = vScrollToBeginning (viewportScroll MainViewport)
 -- | Run an action off the event thread and post what came of it.
 background :: SessionEnv -> (Either SomeException a -> AppEvent) -> IO a -> EventM Name AppState ()
 background env report act =
-  void . liftIO . forkIO $ try act >>= writeBChan (envChan env) . report
+  void . liftIO . forkIO $ try act >>= envPost env . report
 
--- | The ways out of a session, in one place: what "leaving" means is about
--- to change from ending the program to going back a screen.
-leaveSession :: EventM Name AppState ()
-leaveSession = halt
+-- | The ways out of a session, in one place. They only say how the person
+-- left; the program around the session acts on it.
+leave :: SessionExit -> EventM Name AppState ()
+leave how = modify (\st -> st { stLeave = Just how })
 
-leaveForNextBatch :: EventM Name AppState ()
-leaveForNextBatch = modify (\st -> st { stWantsMore = True }) >> halt
+leaveSession, quitApp, leaveForNextBatch :: EventM Name AppState ()
+leaveSession      = leave Back
+quitApp           = leave QuitApp
+leaveForNextBatch = leave NextBatch
 
 -- | Read the background delivery's current state into the session.
 pollSync :: SessionEnv -> EventM Name AppState ()
@@ -144,7 +147,7 @@ startSubmit env = do
   let (st', subs) = beginSubmit st
   put st'
   background env SubmitDone $
-    sioSubmitBatch (envIO env) (writeBChan (envChan env) . SubmitStepped) subs
+    sioSubmitBatch (envIO env) (envPost env . SubmitStepped) subs
 
 -- | While a submission is in flight the only thing to do is leave. That is
 -- safe at any point: every review is in the outbox file before it is sent,
@@ -152,7 +155,7 @@ startSubmit env = do
 handleSubmitting :: V.Event -> EventM Name AppState ()
 handleSubmitting ev =
   case ev of
-    V.EvKey (V.KChar 'q') [V.MCtrl] -> leaveSession
+    V.EvKey (V.KChar 'q') [V.MCtrl] -> quitApp
     V.EvKey V.KEsc []               -> leaveSession
     _                               -> pure ()
 
@@ -247,7 +250,7 @@ handleTeaching t ev =
     V.EvKey (V.KChar 'k') [] -> vScrollBy (viewportScroll MainViewport) (-1)
     V.EvKey (V.KChar 'j') [] -> vScrollBy (viewportScroll MainViewport) 1
     V.EvKey (V.KChar 'q') [] -> leaveSession
-    V.EvKey (V.KChar 'q') [V.MCtrl] -> leaveSession
+    V.EvKey (V.KChar 'q') [V.MCtrl] -> quitApp
     V.EvKey V.KEsc []        -> leaveSession
     _                        -> pure ()
   where
@@ -374,7 +377,7 @@ handleSynonymWait :: (T.Text, [String]) -> V.Event -> EventM Name AppState ()
 handleSynonymWait (inp, acc) ev =
   case ev of
     V.EvKey V.KEsc []               -> modify (setPhase (WrongAnswer inp acc))
-    V.EvKey (V.KChar 'q') [V.MCtrl] -> leaveSession
+    V.EvKey (V.KChar 'q') [V.MCtrl] -> quitApp
     _                               -> pure ()
 
 handleConfirm :: SessionEnv -> V.Event -> EventM Name AppState ()
@@ -392,7 +395,7 @@ handleConfirm env ev =
 handleDone :: SessionEnv -> V.Event -> EventM Name AppState ()
 handleDone env ev =
   case ev of
-    V.EvKey (V.KChar 'q') [V.MCtrl] -> leaveSession
+    V.EvKey (V.KChar 'q') [V.MCtrl] -> quitApp
     V.EvKey V.KEsc []               -> leaveSession
     V.EvKey (V.KChar 'u') [V.MCtrl] ->
       modify $ \st -> st { stOverlay = UserInfo }
@@ -417,7 +420,7 @@ handleNormal env ev =
   case handleSharedCtrlKeys env ev of
     Just action -> action
     Nothing -> case ev of
-      V.EvKey (V.KChar 'q') [V.MCtrl] -> leaveSession
+      V.EvKey (V.KChar 'q') [V.MCtrl] -> quitApp
       V.EvKey V.KEsc []               -> leaveSession
 
       V.EvKey V.KEnter [] -> do

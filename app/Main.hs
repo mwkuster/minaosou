@@ -2,6 +2,7 @@ module Main (main) where
 
 import qualified Cli
 import qualified Api
+import qualified App
 import qualified Config
 import qualified Forecast
 import qualified ForecastCache
@@ -78,20 +79,29 @@ main = do
       if M.null (History.activeLeeches history)
         then putStrLn "No leeches tracked yet."
         else if Cli.leechesStudy leechOpts
-          then Study.newEnv t (Study.practiceSettings cfg) >>= Study.runLeechPractice
+          then do
+            env <- Study.newEnv t (Study.practiceSettings cfg)
+            App.runApp env (App.StartActivity Study.PracticeActivity)
           else listLeeches t history
 
     Cli.Forecast forecastOpts -> do
       t <- requireToken
       runForecast t forecastOpts
 
+    Cli.Home -> do
+      t <- requireToken
+      env <- Study.newEnv t (Study.reviewSettings cfg (Cli.StudyOpts Nothing Nothing False))
+      App.runApp env App.StartHome
+
     Cli.Study studyOpts -> do
       t <- requireToken
-      Study.newEnv t (Study.reviewSettings cfg studyOpts) >>= Study.runReviews
+      env <- Study.newEnv t (Study.reviewSettings cfg studyOpts)
+      App.runApp env (App.StartActivity Study.ReviewsActivity)
 
     Cli.Lessons lessonsOpts -> do
       t <- requireToken
-      Study.newEnv t (Study.lessonSettings cfg lessonsOpts) >>= Study.runLessons
+      env <- Study.newEnv t (Study.lessonSettings cfg lessonsOpts)
+      App.runApp env (App.StartActivity Study.LessonsActivity)
 
 -- | @minaosou leeches@: the tracked leeches, worst first.
 listLeeches :: String -> M.Map Api.SubjectId History.LeechEntry -> IO ()

@@ -34,7 +34,8 @@ data ForecastOpts = ForecastOpts
   } deriving (Show, Eq)
 
 data Command
-  = WhoAmI
+  = Home
+  | WhoAmI
   | Reviews
   | Study StudyOpts
   | Lessons LessonsOpts
@@ -117,7 +118,7 @@ commandParser =
     <> command "init"
          (info (pure Init)   (progDesc "Create or overwrite ~/.config/minaosou/config interactively"))
     )
-  <|> pure (Study (StudyOpts Nothing Nothing False))
+  <|> pure Home
 
 studyParser :: Parser Command
 studyParser =

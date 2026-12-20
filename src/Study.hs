@@ -19,9 +19,11 @@ module Study
     -- * Running
   , Env(..)
   , newEnv
-  , runReviews
-  , runLessons
-  , runLeechPractice
+  , withSettings
+  , withDelivery
+  , Activity(..)
+  , Prepared(..)
+  , prepare
 
     -- * Reporting (pure)
   , SubmitTally(..)
@@ -47,7 +49,7 @@ import Util (shortErr)
 import Control.Applicative ((<|>))
 import Control.Exception (SomeException, finally, try)
 import Control.Monad (forM_, when)
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (intercalate, nub, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe)
@@ -127,6 +129,9 @@ data Env = Env
     -- batch has to see a synonym added during this one. It decides what is
     -- accepted, and adding a second synonym sends WaniKani the complete
     -- list, so a stale copy would wipe out the first.
+  , envPractice  :: IORef (Maybe [Api.SubjectId])
+    -- ^ The leeches still to practise this run, worst first; 'Nothing'
+    -- until practice is first started.
   }
 
 newEnv :: String -> Settings -> IO Env
@@ -135,6 +140,49 @@ newEnv token settings =
     <$> Api.getUser token
     <*> getCurrentTimeZone
     <*> (Api.getMeaningSynonyms token >>= newIORef)
+    <*> newIORef Nothing
+
+-- | The same run with changed settings (from the Settings screen).
+withSettings :: Settings -> Env -> Env
+withSettings settings env = env { envSettings = settings }
+
+--------------------------------------------------------------------------------
+-- Preparing a session
+--------------------------------------------------------------------------------
+
+-- | What a session can be about.
+data Activity = ReviewsActivity | LessonsActivity | PracticeActivity
+  deriving (Show, Eq)
+
+-- | A session ready to be shown: what it is about, what it can do, and what
+-- to do with its outcome once it has been left.
+data Prepared = Prepared
+  { pConfig :: Tui.StudyConfig
+  , pData   :: Tui.SessionData
+  , pIO     :: Tui.SessionIO
+  , pFinish :: Tui.SessionOutcome -> IO ()
+  }
+
+-- | The next batch of this activity, ready to be shown; 'Nothing' when
+-- there is nothing to do. Makes network requests: run it off the UI thread.
+prepare :: Env -> SubmitWorker.Worker -> Activity -> IO (Maybe Prepared)
+prepare env worker activity = case activity of
+  ReviewsActivity -> fmap reviews <$> prepareReviewBatch env worker
+  LessonsActivity -> fmap lessons <$> prepareLessonBatch env worker
+  PracticeActivity -> preparePractice env
+  where
+    reviews batch = Prepared
+      { pConfig = studyConfig env (Tui.Reviews (sDelivery (envSettings env)))
+      , pData   = sessionData env batch
+      , pIO     = sessionIO reviewFlow env worker batch
+      , pFinish = recordReviewSession batch
+      }
+    lessons batch = Prepared
+      { pConfig = studyConfig env Tui.Lessons
+      , pData   = sessionData env batch
+      , pIO     = sessionIO lessonFlow env worker batch
+      , pFinish = const (pure ())
+      }
 
 -- | Add a meaning synonym on WaniKani, and remember it.
 addSynonym :: Env -> Api.SubjectId -> Maybe Api.StudyMaterialId -> [T.Text] -> IO Api.StudyMaterial
@@ -207,24 +255,6 @@ sessionData env batch = Tui.SessionData
 --------------------------------------------------------------------------------
 -- Reviews
 --------------------------------------------------------------------------------
-
--- | Review sessions, one batch after another, until nothing is due or the
--- person stops.
-runReviews :: Env -> IO ()
-runReviews env =
-  withDelivery env $ \worker ->
-    let loop = do
-          next <- prepareReviewBatch env worker
-          case next of
-            Nothing    -> putStrLn "No reviews available right now."
-            Just batch -> do
-              outcome <- Tui.runStudyTui
-                           (studyConfig env (Tui.Reviews (sDelivery (envSettings env))))
-                           (sessionData env batch)
-                           (sessionIO reviewFlow env worker batch)
-              recordReviewSession batch outcome
-              when (Tui.soWantsMore outcome) loop
-    in loop
 
 -- | Run an action with the review delivery going in the background: the
 -- outbox loaded, a worker started on what it held, and on the way out a
@@ -497,24 +527,6 @@ farewellSeconds = 15
 -- Lessons
 --------------------------------------------------------------------------------
 
--- | Lesson sessions, one batch after another: the items WaniKani proposes
--- next, taught on cards, then quizzed. Each item is started on WaniKani as
--- soon as it has been answered right.
-runLessons :: Env -> IO ()
-runLessons env =
-  withDelivery env $ \worker ->
-    let loop = do
-          next <- prepareLessonBatch env worker
-          case next of
-            Nothing    -> putStrLn "No lessons available right now."
-            Just batch -> do
-              outcome <- Tui.runStudyTui
-                           (studyConfig env Tui.Lessons)
-                           (sessionData env batch)
-                           (sessionIO lessonFlow env worker batch)
-              when (Tui.soWantsMore outcome) loop
-    in loop
-
 -- | The lessons WaniKani has waiting, minus those already learned and
 -- waiting in the outbox to be started, and above what the subscription
 -- grants. Each with its level.
@@ -569,35 +581,44 @@ chooseLessons n = take n . Api.lessonOrder
 -- Leech practice
 --------------------------------------------------------------------------------
 
--- | Practice tracked leeches, a batch at a time, worst first.
+-- | The next round of leech practice, worst first, a batch at a time.
 --
 -- Unlike reviews, the items come straight from the leech history rather
 -- than from what WaniKani says is due, and nothing is submitted: finishing
 -- a round only records it locally, so that a clean answer can let a leech
 -- drop off the list (see 'History.applyPracticeSession').
-runLeechPractice :: Env -> IO ()
-runLeechPractice env = do
-  history <- History.loadHistory
-  loop (map History.leSubjectId
-         (sortOn (negate . History.leechWeight) (M.elems (History.activeLeeches history))))
-  where
-    loop [] = pure ()
-    loop remaining = do
-      let (batchIds, restIds) = splitAt (sBatchSize (envSettings env)) remaining
+preparePractice :: Env -> IO (Maybe Prepared)
+preparePractice env = do
+  queued <- readIORef (envPractice env)
+  remaining <- case queued of
+    Just ids -> pure ids
+    Nothing  -> do
+      history <- History.loadHistory
+      pure (map History.leSubjectId
+              (sortOn (negate . History.leechWeight) (M.elems (History.activeLeeches history))))
+  let (batchIds, restIds) = splitAt (sBatchSize (envSettings env)) remaining
+  writeIORef (envPractice env) (Just restIds)
+  if null batchIds
+    then writeIORef (envPractice env) Nothing >> pure Nothing
+    else do
       assignments <- Api.getAssignmentsBySubjectIds (envToken env) batchIds
-      batch   <- loadBatch env batchIds assignments
-      outcome <- Tui.runStudyTui
-                   (studyConfig env Tui.LeechPractice)
-                   (sessionData env batch)
-                   (practiceIO env batch (not (null restIds)))
-      now <- getCurrentTime
-      -- 'Nothing' means the practice round was abandoned before finishing;
-      -- leave the leech history untouched rather than retiring subjects
-      -- that were never fully answered.
-      History.saveHistory $ case Tui.soWrongCounts outcome of
-        Nothing     -> bHistory batch
-        Just counts -> History.applyPracticeSession now batchIds counts (bHistory batch)
-      when (Tui.soWantsMore outcome && not (null restIds)) (loop restIds)
+      batch <- loadBatch env batchIds assignments
+      pure $ Just Prepared
+        { pConfig = studyConfig env Tui.LeechPractice
+        , pData   = sessionData env batch
+        , pIO     = practiceIO env batch (not (null restIds))
+        , pFinish = \outcome -> do
+            now <- getCurrentTime
+            -- 'Nothing' means the practice round was abandoned before
+            -- finishing; leave the leech history untouched rather than
+            -- retiring subjects that were never fully answered.
+            forM_ (Tui.soWrongCounts outcome) $ \counts ->
+              History.saveHistory
+                (History.applyPracticeSession now batchIds counts (bHistory batch))
+            -- An abandoned round comes back first next time.
+            when (Tui.soWrongCounts outcome == Nothing) $
+              modifyIORef' (envPractice env) (fmap (batchIds ++))
+        }
 
 practiceIO :: Env -> Batch -> Bool -> Tui.SessionIO
 practiceIO env batch moreToCome = Tui.SessionIO

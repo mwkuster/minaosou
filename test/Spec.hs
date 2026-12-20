@@ -26,6 +26,7 @@ import System.Directory
 import System.FilePath ((</>))
 import qualified Romaji
 import qualified TuiSpec
+import qualified AppSpec
 import qualified SrsSpec
 import qualified StudySpec
 import qualified SubmitWorkerSpec
@@ -40,6 +41,7 @@ import qualified Outbox
 main :: IO ()
 main = hspec $ do
   TuiSpec.spec
+  AppSpec.spec
   SrsSpec.spec
   StudySpec.spec
   SubmitWorkerSpec.spec

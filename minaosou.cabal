@@ -44,6 +44,8 @@ library
     hs-source-dirs:   src
     exposed-modules:
         Api
+      , App
+      , App.State
       , Cli
       , Config
       , Forecast
@@ -116,7 +118,7 @@ test-suite minaosou-test
     type:             exitcode-stdio-1.0
     main-is:          Spec.hs
     hs-source-dirs:   test
-    other-modules:    SrsSpec, StudySpec, SubmitWorkerSpec, TuiSpec
+    other-modules:    AppSpec, SrsSpec, StudySpec, SubmitWorkerSpec, TuiSpec
     -- A partial pattern or a shadowed name is how a test is written, not a
     -- mistake in it: `let [sub] = ...` failing to match fails the test.
     ghc-options:

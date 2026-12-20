@@ -3,6 +3,8 @@
 module Tui.Draw
   ( drawUi
   , theMap
+  , wideTxtWrap
+  , hintBox
   ) where
 
 import qualified Api

@@ -25,6 +25,7 @@ module Tui.State
   , SessionIO(..)
   , SessionData(..)
   , SessionOutcome(..)
+  , SessionExit(..)
   , initSession
   , sessionOutcome
 
@@ -424,7 +425,7 @@ data SubmitPhase
     -- they were in the outbox before anything else happened.
   deriving (Show, Eq)
 
--- | Session-wide settings for 'Tui.runStudyTui', grouped into one record so
+-- | Session-wide settings, grouped into one record so
 -- a new setting doesn't grow the function's positional-argument list
 -- further and similarly-typed values can't be swapped by position at a call
 -- site.
@@ -511,10 +512,16 @@ data SessionData = SessionData
     -- ^ Wrong counts from earlier sessions, for "missed before".
   }
 
+-- | How the person left a session.
+data SessionExit
+  = Back       -- ^ Esc: back to wherever the session was opened from
+  | NextBatch  -- ^ Ctrl-n: straight on to the next batch
+  | QuitApp    -- ^ Ctrl-q: out of the program altogether
+  deriving (Show, Eq)
+
 -- | What a session comes back with.
 data SessionOutcome = SessionOutcome
-  { soWantsMore   :: Bool
-    -- ^ The person asked for the next batch rather than to stop.
+  { soExit        :: SessionExit
   , soWrongCounts :: Maybe [(Api.SubjectId, Int, Int)]
     -- ^ See 'recordableWrongCounts'.
   } deriving (Show, Eq)
@@ -524,6 +531,7 @@ data SessionOutcome = SessionOutcome
 --------------------------------------------------------------------------------
 
 data Name = QueueList | InfoViewport | UserViewport | ReviewViewport | DoneViewport | MainViewport
+  | ScreenViewport  -- ^ the scrolling body of an application screen (Home, Forecast, …)
   deriving (Ord, Eq, Show)
 
 data Overlay = NoOverlay | AllInfo | UserInfo | ReviewSchedule
@@ -548,7 +556,9 @@ data AppState = AppState
   , stPriorWrong    :: M.Map Api.SubjectId (Int, Int)  -- cross-session wrong counts, read-only this session
   , stError         :: Maybe Text                      -- transient error message (network etc.)
   , stNotice        :: Maybe Text                      -- transient positive notice (e.g. "synonym added")
-  , stWantsMore     :: Bool
+  , stLeave         :: Maybe SessionExit
+    -- ^ Set when the person leaves; whoever runs the session takes it from
+    -- there. A session never ends the program itself.
   , stAudioPlayer   :: Maybe String                    -- command to play audio (e.g. "mpv --really-quiet")
   , stAudioAutoplay :: Bool                            -- auto-play reading audio on first appearance (config)
   , stAutoplayed    :: S.Set Api.SubjectId             -- subjects already auto-played this session
@@ -595,7 +605,7 @@ initSession cfg sd start queue = AppState
   , stPriorWrong    = sdPriorWrong sd
   , stError         = Nothing
   , stNotice        = Nothing
-  , stWantsMore     = False
+  , stLeave         = Nothing
   , stAudioPlayer   = scAudioPlayer cfg
   , stAudioAutoplay = scAudioAutoplay cfg
   , stAutoplayed    = S.empty
@@ -625,7 +635,7 @@ onScreenSubject st = case stTeach st of
   Nothing -> qSubject <$> currentQuestion st
 
 sessionOutcome :: AppState -> SessionOutcome
-sessionOutcome st = SessionOutcome (stWantsMore st) (recordableWrongCounts st)
+sessionOutcome st = SessionOutcome (fromMaybe Back (stLeave st)) (recordableWrongCounts st)
 
 --------------------------------------------------------------------------------
 -- Session logic
