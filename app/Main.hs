@@ -92,6 +92,10 @@ main = do
       t <- requireToken
       Study.newEnv t (Study.reviewSettings cfg studyOpts) >>= Study.runReviews
 
+    Cli.Lessons lessonsOpts -> do
+      t <- requireToken
+      Study.newEnv t (Study.lessonSettings cfg lessonsOpts) >>= Study.runLessons
+
 -- | @minaosou leeches@: the tracked leeches, worst first.
 listLeeches :: String -> M.Map Api.SubjectId History.LeechEntry -> IO ()
 listLeeches t history = do

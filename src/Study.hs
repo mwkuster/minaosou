@@ -14,19 +14,23 @@ module Study
     Settings(..)
   , reviewSettings
   , practiceSettings
+  , lessonSettings
 
     -- * Running
   , Env(..)
   , newEnv
   , runReviews
+  , runLessons
   , runLeechPractice
 
     -- * Reporting (pure)
   , SubmitTally(..)
   , submitTally
   , submitSummary
+  , chooseLessons
   , fmtSub
   , fmtLeechPractice
+  , fmtStart
   , subjLabel
   , applyStudyMaterials
   ) where
@@ -64,6 +68,8 @@ data Settings = Settings
   , sAudioPlayer   :: Maybe String
   , sAudioAutoplay :: Bool
   , sDelivery      :: Tui.Delivery
+  , sLessonBatch   :: Maybe Int
+    -- ^ Lessons per batch. 'Nothing' takes the batch size set on WaniKani.
   } deriving (Show, Eq)
 
 -- | Settings for @minaosou study@: the command line over the config file
@@ -78,6 +84,12 @@ reviewSettings cfg opts = (practiceSettings cfg)
                       else Tui.AtEnd
   }
 
+-- | Settings for @minaosou lessons@: the command line over the config file
+-- over the batch size set on WaniKani (applied when the batch is fetched).
+lessonSettings :: Config.MinaosouConfig -> Cli.LessonsOpts -> Settings
+lessonSettings cfg opts = (practiceSettings cfg)
+  { sLessonBatch = Cli.lessonsCount opts <|> Config.cfgLessonBatchSize cfg }
+
 -- | Settings for @minaosou leeches --study@, which has no options of its
 -- own: the config file over the defaults.
 practiceSettings :: Config.MinaosouConfig -> Settings
@@ -87,6 +99,7 @@ practiceSettings cfg = Settings
   , sAudioPlayer   = Config.cfgAudioPlayer cfg
   , sAudioAutoplay = fromMaybe False (Config.cfgAudioAutoplay cfg)
   , sDelivery      = Tui.AtEnd
+  , sLessonBatch   = Config.cfgLessonBatchSize cfg
   }
 
 -- | A configured batch size of 0 means "all available".
@@ -146,9 +159,14 @@ data Batch = Batch
 
 -- | Fetch what a session on these subjects needs.
 loadBatch :: Env -> [Api.SubjectId] -> [Api.Assignment] -> IO Batch
-loadBatch env subjectIds assignments = do
+loadBatch env subjectIds assignments =
+  Api.getSubjectsByIds (envToken env) subjectIds >>= \subjects -> loadBatchOf env subjects assignments
+
+-- | 'loadBatch' for subjects already fetched.
+loadBatchOf :: Env -> [Api.Subject] -> [Api.Assignment] -> IO Batch
+loadBatchOf env fetched assignments = do
   materials <- readIORef (envMaterials env)
-  subjects  <- applyStudyMaterials materials <$> Api.getSubjectsByIds (envToken env) subjectIds
+  let subjects = applyStudyMaterials materials fetched
   context   <- fetchSubjectContext (envToken env) materials subjects
   history   <- History.loadHistory
   let subjToAsg = M.fromList [ (Api.asSubjectId a, a) | a <- assignments ]
@@ -200,7 +218,7 @@ runReviews env =
               outcome <- Tui.runStudyTui
                            (studyConfig env (Tui.Reviews (sDelivery (envSettings env))))
                            (sessionData env batch)
-                           (reviewIO env worker batch)
+                           (sessionIO reviewFlow env worker batch)
               recordReviewSession batch outcome
               when (Tui.soWantsMore outcome) loop
     in loop
@@ -271,31 +289,65 @@ dueAssignments env worker = do
   due      <- Api.getAvailableAssignments (envToken env) now (sBatchSize (envSettings env))
   pure (filter (\a -> not (Api.asId a `Set.member` inOutbox)) due)
 
-reviewIO :: Env -> SubmitWorker.Worker -> Batch -> Tui.SessionIO
-reviewIO env worker batch = Tui.SessionIO
+-- | What differs between handing over reviews and handing over lessons: the
+-- kind of outbox entry, the word for what happened, and how to tell whether
+-- there is more to do.
+data Flow = Flow
+  { flKind  :: Outbox.Kind
+  , flEntry :: UTCTime -> Tui.Submission -> Outbox.Entry
+  , flVerb  :: String
+    -- ^ "Submitted" / "Started"
+  , flMore  :: Env -> SubmitWorker.Worker -> UTCTime -> IO (String, Bool)
+    -- ^ After a batch: what is left to say, and whether there is a next
+    -- batch.
+  }
+
+reviewFlow :: Flow
+reviewFlow = Flow
+  { flKind  = Outbox.ReviewKind
+  , flEntry = toEntry
+  , flVerb  = "Submitted"
+  , flMore  = \env worker now -> do
+      summary <- Api.getSummary (envToken env)
+      due     <- dueAssignments env worker
+      pure (". Reviews available now: " <> show (Api.reviewsAvailableNow now summary), not (null due))
+  }
+
+lessonFlow :: Flow
+lessonFlow = Flow
+  { flKind  = Outbox.StartKind
+  , flEntry = \at s -> Outbox.startEntry at (Tui.subAssignmentId s)
+  , flVerb  = "Started"
+  , flMore  = \env worker _ -> do
+      waiting <- waitingLessons env worker
+      pure (". Lessons waiting: " <> show (length waiting), not (null waiting))
+  }
+
+sessionIO :: Flow -> Env -> SubmitWorker.Worker -> Batch -> Tui.SessionIO
+sessionIO flow env worker batch = Tui.SessionIO
   { Tui.sioSync = Tui.SyncHooks
       { Tui.shEnqueue = \sub -> do
           answeredAt <- getCurrentTime
-          SubmitWorker.enqueue worker [toEntry answeredAt sub]
+          SubmitWorker.enqueue worker [flEntry flow answeredAt sub]
       , Tui.shRetryNow = SubmitWorker.retryNow worker
-      , Tui.shPoll     = pollSync worker (bAsgToInfo batch)
+      , Tui.shPoll     = pollSync (flKind flow) worker (bAsgToInfo batch)
       }
   , Tui.sioRefreshSummary = refreshSummary env
-  , Tui.sioSubmitBatch    = submitReviews env worker batch
+  , Tui.sioSubmitBatch    = submitBatch flow env worker batch
   , Tui.sioAddSynonym     = addSynonym env
   }
 
--- | Submit a batch of reviews.
+-- | Submit a batch: reviews, or lesson starts.
 --
 -- Runs in a thread the TUI forked, with no other safety net, so nothing may
 -- escape it: an exception here would otherwise end the submission without a
--- word on screen. The reviews themselves are past harm by then -- 'enqueue'
+-- word on screen. The entries themselves are past harm by then -- 'enqueue'
 -- has them on disk before anything else happens.
-submitReviews
-  :: Env -> SubmitWorker.Worker -> Batch
+submitBatch
+  :: Flow -> Env -> SubmitWorker.Worker -> Batch
   -> (Tui.SubmitStep -> IO ()) -> [Tui.Submission] -> IO Tui.SubmitResult
-submitReviews env worker batch report subs = do
-  r <- try (submitReviewsCore env worker batch report subs)
+submitBatch flow env worker batch report subs = do
+  r <- try (submitBatchCore flow env worker batch report subs)
   case r of
     Right result -> pure result
     Left (e :: SomeException) ->
@@ -306,21 +358,22 @@ submitReviews env worker batch report subs = do
         , Tui.srPending = 0
         }
 
--- | Hand every review of the batch to the worker and wait for what becomes
--- of them. With submit_as_you_go most are long delivered by now and
--- 'enqueue' skips them; without it this is where they are first handed
--- over. Either way it is the same path, and the same guarantees.
-submitReviewsCore
-  :: Env -> SubmitWorker.Worker -> Batch
+-- | Hand every entry of the batch to the worker and wait for what becomes
+-- of them. Handed over as they were completed, most are long delivered by
+-- now and 'enqueue' skips them; otherwise this is where they are first
+-- handed over. Either way it is the same path, and the same guarantees.
+submitBatchCore
+  :: Flow -> Env -> SubmitWorker.Worker -> Batch
   -> (Tui.SubmitStep -> IO ()) -> [Tui.Submission] -> IO Tui.SubmitResult
-submitReviewsCore env worker batch report subs = do
+submitBatchCore flow env worker batch report subs = do
   ts <- getCurrentTime
-  SubmitWorker.enqueue worker (map (toEntry ts) subs)
-  outcomes <- SubmitWorker.awaitSettled worker (map reviewKey subs) (report Tui.ReviewPosted)
-  let outcomeOf s = M.lookup (reviewKey s) outcomes
-      details     = [ (Tui.subAssignmentId s, fmtSub (bAsgToInfo batch) s (outcomeOf s)) | s <- subs ]
+  SubmitWorker.enqueue worker (map (flEntry flow ts) subs)
+  let keyOf s = (flKind flow, Tui.subAssignmentId s)
+  outcomes <- SubmitWorker.awaitSettled worker (map keyOf subs) (report Tui.ReviewPosted)
+  let outcomeOf s = M.lookup (keyOf s) outcomes
+      details     = [ (Tui.subAssignmentId s, lineFor (flKind flow) (bAsgToInfo batch) s (outcomeOf s)) | s <- subs ]
       tally       = submitTally (map outcomeOf subs)
-      submitMsg   = submitSummary tally
+      submitMsg   = submitSummary (flVerb flow) tally
       result msg hasMore = Tui.SubmitResult
         { Tui.srMessage = msg
         , Tui.srHasMore = hasMore
@@ -328,22 +381,19 @@ submitReviewsCore env worker batch report subs = do
         , Tui.srPending = stPending tally
         }
   if stPending tally > 0
-    -- The link is down; asking for the review count now would only wait
-    -- out the same failure. The TUI asks for this result again once the
-    -- rest is through.
+    -- The link is down; asking what else there is now would only wait out
+    -- the same failure. The TUI asks for this result again once the rest is
+    -- through.
     then pure (result submitMsg False)
     else do
       now <- getCurrentTime
-      -- The reviews above are already posted; don't let a network blip on
+      -- The entries above are already sent; don't let a network blip on
       -- this trailing status check throw away those per-item results.
-      status <- try ((,) <$> Api.getSummary (envToken env) <*> dueAssignments env worker)
+      status <- try (flMore flow env worker now)
       pure $ case status of
-        Right (summary, due) ->
-          result (submitMsg <> ". Reviews available now: "
-                    <> show (Api.reviewsAvailableNow now summary))
-                 (not (null due))
+        Right (more, hasMore) -> result (submitMsg <> more) hasMore
         Left (e :: SomeException) ->
-          result (submitMsg <> ". (could not refresh review count: " <> shortErr e <> ")") False
+          result (submitMsg <> ". (could not check what is left: " <> shortErr e <> ")") False
 
 -- | Write a session's misses into the leech history. 'Nothing' means no
 -- review of the batch was handed over, and nothing is recorded.
@@ -360,28 +410,38 @@ toEntry :: UTCTime -> Tui.Submission -> Outbox.Entry
 toEntry ts s =
   Outbox.reviewEntry ts (Tui.subAssignmentId s) (Tui.subWrongMeaning s) (Tui.subWrongReading s)
 
-reviewKey :: Tui.Submission -> Outbox.Key
-reviewKey s = (Outbox.ReviewKind, Tui.subAssignmentId s)
-
 -- | What the TUI shows of the delivery: the worker's state, and the
 -- Done-screen line of each review of this batch that has an outcome. One
 -- that does not belong to the batch on screen (left over from an earlier
 -- run) only shows up in the counts.
 pollSync
-  :: SubmitWorker.Worker
+  :: Outbox.Kind
+  -> SubmitWorker.Worker
   -> M.Map Api.AssignmentId (Api.Subject, Api.Assignment)
   -> IO (SubmitWorker.Snapshot, M.Map Api.AssignmentId String)
-pollSync worker asgToInfo = do
+pollSync kind worker asgToInfo = do
   snap     <- SubmitWorker.snapshot worker
   outcomes <- SubmitWorker.outcomes worker
   pure ( snap
        , M.fromList
-           [ (aid, fmtSub asgToInfo (Tui.Submission aid wrongMeaning wrongReading) (Just outcome))
-           | ((Outbox.ReviewKind, aid), (e, outcome)) <- M.toList outcomes
+           [ (aid, lineFor kind asgToInfo (submissionOf e) (Just outcome))
+           | ((k, aid), (e, outcome)) <- M.toList outcomes
+           , k == kind
            , aid `M.member` asgToInfo
-           , Outbox.Review wrongMeaning wrongReading <- [Outbox.eWhat e]
            ]
        )
+  where
+    submissionOf e = case Outbox.eWhat e of
+      Outbox.Review wm wr -> Tui.Submission (Outbox.eAssignment e) wm wr
+      Outbox.Start        -> Tui.Submission (Outbox.eAssignment e) 0 0
+
+-- | A Done-screen line for an entry of this kind.
+lineFor
+  :: Outbox.Kind
+  -> M.Map Api.AssignmentId (Api.Subject, Api.Assignment)
+  -> Tui.Submission -> Maybe SubmitWorker.Outcome -> String
+lineFor Outbox.ReviewKind = fmtSub
+lineFor Outbox.StartKind  = fmtStart
 
 -- | Say so when the outbox was not found the way it was left: reviews still
 -- to be sent, entries from a newer version, or a file that had to be moved
@@ -391,7 +451,7 @@ reportOutboxLoad loaded = do
   let entries = Outbox.ldEntries loaded
   when (not (null entries)) $
     putStrLn $ "Sending " <> show (length entries)
-            <> " review(s) an earlier session could not get to WaniKani."
+            <> " item(s) an earlier session could not get to WaniKani."
   when (not (null (Outbox.ldForeign loaded))) $
     hPutStrLn stderr $ "Note: the outbox holds " <> show (length (Outbox.ldForeign loaded))
                     <> " entry(ies) this version of minaosou does not understand. They are left in place."
@@ -406,22 +466,22 @@ farewell :: SubmitWorker.Worker -> IO ()
 farewell worker = do
   before <- SubmitWorker.snapshot worker
   when (SubmitWorker.snQueued before > 0 && SubmitWorker.snLink before == SubmitWorker.Online) $ do
-    putStrLn ("Sending " <> show (SubmitWorker.snQueued before) <> " remaining review(s)…")
+    putStrLn ("Sending " <> show (SubmitWorker.snQueued before) <> " remaining item(s) to WaniKani…")
     hFlush stdout
   after <- SubmitWorker.drain worker farewellSeconds
   path  <- Outbox.outboxPath
   when (SubmitWorker.snQueued after > 0) $
     putStrLn $ show (SubmitWorker.snQueued after)
-            <> " review(s) could not be sent to WaniKani yet. They are saved in " <> path
-            <> " and will be sent the next time you run minaosou study."
+            <> " item(s) could not be sent to WaniKani yet. They are saved in " <> path
+            <> " and will be sent the next time you run minaosou."
   when (SubmitWorker.snRefused after > 0) $
     putStrLn $ show (SubmitWorker.snRefused after)
-            <> " review(s) were refused by WaniKani. They are kept in " <> path
+            <> " item(s) were refused by WaniKani. They are kept in " <> path
             <> " for another try next run."
   when (SubmitWorker.snDropped after > 0) $
     putStrLn $ show (SubmitWorker.snDropped after)
-            <> " review(s) were refused by WaniKani a second time and have been dropped."
-            <> " Their items will come up for review again."
+            <> " item(s) were refused by WaniKani a second time and have been dropped."
+            <> " They will come up again."
   forM_ (SubmitWorker.snDiskError after) $ \err ->
     hPutStrLn stderr ("Warning: could not write " <> path <> ": " <> err)
 
@@ -429,6 +489,78 @@ farewell worker = do
 -- short enough that quitting still feels like quitting.
 farewellSeconds :: Double
 farewellSeconds = 15
+
+--------------------------------------------------------------------------------
+-- Lessons
+--------------------------------------------------------------------------------
+
+-- | Lesson sessions, one batch after another: the items WaniKani proposes
+-- next, taught on cards, then quizzed. Each item is started on WaniKani as
+-- soon as it has been answered right.
+runLessons :: Env -> IO ()
+runLessons env =
+  withDelivery env $ \worker ->
+    let loop = do
+          next <- prepareLessonBatch env worker
+          case next of
+            Nothing    -> putStrLn "No lessons available right now."
+            Just batch -> do
+              outcome <- Tui.runStudyTui
+                           (studyConfig env Tui.Lessons)
+                           (sessionData env batch)
+                           (sessionIO lessonFlow env worker batch)
+              when (Tui.soWantsMore outcome) loop
+    in loop
+
+-- | The lessons WaniKani has waiting, minus those already learned and
+-- waiting in the outbox to be started, and above what the subscription
+-- grants. Each with its level.
+waitingLessons :: Env -> SubmitWorker.Worker -> IO [(Api.Assignment, Int)]
+waitingLessons env worker = do
+  inOutbox <- SubmitWorker.outboxIds worker Outbox.StartKind
+  queue    <- Api.getLessonQueue (envToken env)
+  let cap = min (Api.userLevel (envUser env)) (Api.userMaxLevelGranted (envUser env))
+  pure [ (a, lvl) | (a, lvl) <- queue
+                  , not (Api.asId a `Set.member` inOutbox)
+                  , lvl == 0 || lvl <= cap ]
+
+-- | The next batch of lessons, in WaniKani's order, or 'Nothing' when none
+-- are waiting.
+prepareLessonBatch :: Env -> SubmitWorker.Worker -> IO (Maybe Batch)
+prepareLessonBatch env worker = do
+  SubmitWorker.beginBatch worker
+  waiting <- waitingLessons env worker
+  let size = lessonBatchSize env
+      -- Only the levels that can contribute to this batch need their
+      -- subjects fetched to be put in order.
+      candidates = takeLevelsFor size waiting
+  if null candidates
+    then pure Nothing
+    else do
+      subjects <- Api.getSubjectsByIds (envToken env) (map (Api.asSubjectId . fst) candidates)
+      let chosen = chooseLessons size subjects
+          chosenIds = Set.fromList (map Api.subjId chosen)
+      Just <$> loadBatchOf env chosen
+                 [ a | (a, _) <- candidates, Api.asSubjectId a `Set.member` chosenIds ]
+
+lessonBatchSize :: Env -> Int
+lessonBatchSize env =
+  max 1 (fromMaybe defaultLessonBatch
+           (sLessonBatch (envSettings env) <|> Api.userLessonsBatchSize (envUser env)))
+
+-- | WaniKani's own default.
+defaultLessonBatch :: Int
+defaultLessonBatch = 5
+
+-- | Every waiting lesson at the levels the first @n@ of them reach.
+takeLevelsFor :: Int -> [(Api.Assignment, Int)] -> [(Api.Assignment, Int)]
+takeLevelsFor n waiting = case drop (n - 1) (sortOn snd waiting) of
+  []             -> waiting
+  ((_, top) : _) -> [ w | w@(_, lvl) <- waiting, lvl <= top ]
+
+-- | The first @n@ subjects in the order WaniKani teaches them.
+chooseLessons :: Int -> [Api.Subject] -> [Api.Subject]
+chooseLessons n = take n . Api.lessonOrder
 
 --------------------------------------------------------------------------------
 -- Leech practice
@@ -559,9 +691,9 @@ submitTally os = SubmitTally
   }
 
 -- | e.g. @Submitted 18 (2 not sent yet -- saved, retrying)@.
-submitSummary :: SubmitTally -> String
-submitSummary tally =
-  "Submitted " <> show (stDelivered tally)
+submitSummary :: String -> SubmitTally -> String
+submitSummary verb tally =
+  verb <> " " <> show (stDelivered tally)
   <> (if null notes then "" else " (" <> intercalate ", " notes <> ")")
   where
     notes =
@@ -604,6 +736,25 @@ fmtSub asgToInfo s outcome =
       Just (SubmitWorker.Refused e)     -> " (refused: " <> e <> ")"
       Just (SubmitWorker.Dropped e)     -> " (refused again and dropped, will be asked again: " <> e <> ")"
       Nothing                           -> " (not sent yet)"
+
+-- | A lesson's line: the item, and whether it is now in reviews. A lesson
+-- quiz's misses are not reported -- they cost nothing.
+fmtStart
+  :: M.Map Api.AssignmentId (Api.Subject, Api.Assignment)
+  -> Tui.Submission
+  -> Maybe SubmitWorker.Outcome
+  -> String
+fmtStart asgToInfo s outcome = name <> "  " <> status
+  where
+    name = case M.lookup (Tui.subAssignmentId s) asgToInfo of
+      Just (subj, _) -> subjLabel subj
+      Nothing        -> "assignment #" <> show (Tui.subAssignmentId s)
+    status = case outcome of
+      Just (SubmitWorker.Delivered _)   -> "started → Apprentice"
+      Just SubmitWorker.AlreadyRecorded -> "already started on WaniKani"
+      Just (SubmitWorker.Refused e)     -> "refused: " <> e
+      Just (SubmitWorker.Dropped e)     -> "refused again and dropped: " <> e
+      Nothing                           -> "learned, not sent yet"
 
 -- | Like 'fmtSub', for a leech-only practice round: no WaniKani submission
 -- happened, so there is no ending SRS stage to report.

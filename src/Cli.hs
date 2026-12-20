@@ -3,6 +3,7 @@ module Cli
   , Command(..)
   , StudyOpts(..)
   , LeechesOpts(..)
+  , LessonsOpts(..)
   , ForecastOpts(..)
   , parseCli
   ) where
@@ -15,6 +16,10 @@ data StudyOpts = StudyOpts
   { studyBatchSize    :: Maybe Int
   , studyRequeueAfter :: Maybe Int
   , studySubmitAsYouGo :: Bool
+  } deriving (Show, Eq)
+
+newtype LessonsOpts = LessonsOpts
+  { lessonsCount :: Maybe Int
   } deriving (Show, Eq)
 
 newtype LeechesOpts = LeechesOpts
@@ -32,6 +37,7 @@ data Command
   = WhoAmI
   | Reviews
   | Study StudyOpts
+  | Lessons LessonsOpts
   | Leeches LeechesOpts
   | Forecast ForecastOpts
   | Init
@@ -102,6 +108,8 @@ commandParser =
          (info (pure Reviews) (progDesc "Show review schedule for the next 24 hours"))
     <> command "study"
          (info studyParser   (progDesc "Start a review batch (max N items)"))
+    <> command "lessons"
+         (info lessonsParser (progDesc "Learn the next items WaniKani has waiting for you"))
     <> command "leeches"
          (info leechesParser (progDesc "List subjects tracked as leeches (repeated wrong answers across sessions)"))
     <> command "forecast"
@@ -122,6 +130,15 @@ studyParser =
            <> help "Send each review to WaniKani as soon as its item is completed, \
                    \instead of all of them at the end of the batch \
                    \(same as submit_as_you_go=true in the config)" )
+
+lessonsParser :: Parser Command
+lessonsParser =
+  fmap (Lessons . LessonsOpts) $
+    optional $
+      option auto
+        ( long "count"
+       <> metavar "N"
+       <> help "Lessons per batch (overrides config lesson_batch_size, which overrides your WaniKani setting)" )
 
 forecastParser :: Parser Command
 forecastParser =

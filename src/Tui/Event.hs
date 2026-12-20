@@ -1,3 +1,4 @@
+{-# LANGUAGE MultiWayIf #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
@@ -63,20 +64,22 @@ handleEvent env (VtyEvent ev) = do
   st <- get
   -- Whatever was on screen while the user was thinking gets charged the time
   -- this event ends, so it has to be read before the handler runs.
-  let onScreen = Api.subjId . qSubject <$> currentQuestion st
+  let onScreen = Api.subjId <$> onScreenSubject st
   if stOverlay st /= NoOverlay
     then handleOverlay ev
     else do
-      if quizDone (stQuiz st)
-        then case stSubmit st of
-          Confirming -> handleConfirm env ev
-          InFlight{} -> handleSubmitting ev
-          _          -> handleDone env ev
-        else case qzPhase (stQuiz st) of
-          WrongAnswer _ _     -> handleWrongAnswer env ev
-          SynonymEntry _ _    -> handleSynonymEntry env ev
-          SynonymSubmitting p -> handleSynonymWait p ev
-          _                   -> handleNormal env ev
+      if | Just t <- stTeach st -> handleTeaching t ev
+         | quizDone (stQuiz st) ->
+          case stSubmit st of
+            Confirming -> handleConfirm env ev
+            InFlight{} -> handleSubmitting ev
+            _          -> handleDone env ev
+         | otherwise ->
+          case qzPhase (stQuiz st) of
+            WrongAnswer _ _     -> handleWrongAnswer env ev
+            SynonymEntry _ _    -> handleSynonymEntry env ev
+            SynonymSubmitting p -> handleSynonymWait p ev
+            _                   -> handleNormal env ev
       autoplayIfNeeded
   accountTime onScreen
   handOverCompleted env
@@ -169,7 +172,7 @@ autoplayIfNeeded :: EventM Name AppState ()
 autoplayIfNeeded = do
   st <- get
   case currentQuestion st of
-    Just q | shouldAutoplay st q -> do
+    Just q | stTeach st == Nothing, shouldAutoplay st q -> do
       put (markAutoplayed q st)
       liftIO $ playAudio (stAudioPlayer st) (qSubject q)
     _ -> pure ()
@@ -220,6 +223,41 @@ handleOverlay ev =
       case overlayViewport (stOverlay st) of
         Nothing -> pure ()
         Just vp -> vScrollBy (viewportScroll vp) n
+
+-- | A lesson card is on screen. Nothing is typed here, so the keys are
+-- plain ones: forward and back through the sections and items, audio, the
+-- info overlays, and leaving. Past the last section of the last item the
+-- quiz begins.
+handleTeaching :: Teach -> V.Event -> EventM Name AppState ()
+handleTeaching t ev =
+  case ev of
+    V.EvKey V.KRight []      -> forward
+    V.EvKey (V.KChar 'l') [] -> forward
+    V.EvKey V.KEnter []      -> forward
+    V.EvKey (V.KChar ' ') [] -> forward
+    V.EvKey V.KLeft []       -> back
+    V.EvKey (V.KChar 'h') [] -> back
+    V.EvKey (V.KChar 'n') [] -> maybe startQuiz setTeach (teachNextItem t) >> resetMainScroll
+    V.EvKey (V.KChar 'b') [] -> setTeach (teachPrevItem t) >> resetMainScroll
+    V.EvKey (V.KChar 'p') [] -> playTaught
+    V.EvKey (V.KChar 'p') [V.MCtrl] -> playTaught
+    V.EvKey (V.KChar 'u') []        -> modify $ \st -> st { stOverlay = UserInfo }
+    V.EvKey V.KUp []         -> vScrollBy (viewportScroll MainViewport) (-1)
+    V.EvKey V.KDown []       -> vScrollBy (viewportScroll MainViewport) 1
+    V.EvKey (V.KChar 'k') [] -> vScrollBy (viewportScroll MainViewport) (-1)
+    V.EvKey (V.KChar 'j') [] -> vScrollBy (viewportScroll MainViewport) 1
+    V.EvKey (V.KChar 'q') [] -> leaveSession
+    V.EvKey (V.KChar 'q') [V.MCtrl] -> leaveSession
+    V.EvKey V.KEsc []        -> leaveSession
+    _                        -> pure ()
+  where
+    setTeach t' = modify $ \st -> st { stTeach = Just t' }
+    forward = maybe startQuiz setTeach (teachForward t) >> resetMainScroll
+    back    = setTeach (teachBack t) >> resetMainScroll
+    startQuiz = modify finishTeaching >> autoplayIfNeeded
+    playTaught = do
+      st <- get
+      liftIO $ playAudio (stAudioPlayer st) (teachSubject t)
 
 -- | Settle the question on screen in the given way.
 resolveCurrent :: Resolution -> EventM Name AppState ()

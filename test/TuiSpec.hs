@@ -596,6 +596,80 @@ spec = do
         standing st `shouldBe` standing movedOn
         Tui.stError st `shouldBe` Just "synonym add failed: HTTP 422"
 
+  describe "lesson cards" $ do
+    let kanji = kanjiSubj { Api.subjComponentIds = [sid 2], Api.subjAmalgamationIds = [sid 3] }
+        vocab = vocabSubj { Api.subjComponentIds = [sid 1], Api.subjContextSentences = [("学校へ行く。", "I go to school.")] }
+        kana  = vocabSubj { Api.subjType = Api.KanaVocabulary, Api.subjReadings = [], Api.subjComponentIds = [] }
+        Just t0 = Tui.newTeach [radicalSubj, kanji]
+        at t = (Api.subjId (Tui.teachSubject t), Tui.teachSection t)
+
+    describe "sections" $ do
+      it "has a radical show only its meaning" $
+        Tui.sections radicalSubj `shouldBe` [Tui.Meaning]
+      it "has a kanji show its radicals, meaning, reading and the words it is in" $
+        Tui.sections kanji `shouldBe` [Tui.Composition, Tui.Meaning, Tui.Reading, Tui.Examples]
+      it "has vocabulary show its kanji, meaning, reading and example sentences" $
+        Tui.sections vocab `shouldBe` [Tui.Composition, Tui.Meaning, Tui.Reading, Tui.Examples]
+      it "leaves out what there is nothing to show for" $
+        Tui.sections kana `shouldBe` [Tui.Meaning]
+      it "leaves out examples a kanji has none of" $
+        Tui.sections kanji { Api.subjAmalgamationIds = [] } `shouldBe` [Tui.Composition, Tui.Meaning, Tui.Reading]
+
+    describe "paging" $ do
+      it "starts on the first item's first section" $
+        at t0 `shouldBe` (sid 2, Tui.Meaning)
+      it "goes on to the next item after the last section of one" $
+        fmap at (Tui.teachForward t0) `shouldBe` Just (sid 1, Tui.Composition)
+      it "goes through an item's sections in order" $
+        fmap at (Tui.teachForward t0 >>= Tui.teachForward >>= Tui.teachForward)
+          `shouldBe` Just (sid 1, Tui.Reading)
+      it "ends after the last section of the last item: the quiz begins" $
+        (Tui.teachForward t0 >>= Tui.teachForward >>= Tui.teachForward >>= Tui.teachForward >>= Tui.teachForward)
+          `shouldBe` Nothing
+      it "goes back into the previous item's last section" $
+        fmap (at . Tui.teachBack) (Tui.teachForward t0) `shouldBe` Just (sid 2, Tui.Meaning)
+      it "goes back to the item before from the start of the next one" $
+        fmap (at . Tui.teachBack . Tui.teachBack) (Tui.teachForward t0 >>= Tui.teachForward)
+          `shouldBe` Just (sid 2, Tui.Meaning)
+      it "stays put going back from the very first section" $
+        at (Tui.teachBack t0) `shouldBe` at t0
+      it "skips to the next item's start" $
+        fmap at (Tui.teachNextItem t0) `shouldBe` Just (sid 1, Tui.Composition)
+      it "has no next item after the last" $
+        (Tui.teachNextItem t0 >>= Tui.teachNextItem) `shouldBe` Nothing
+      it "goes back to the start of the item, then to the one before" $ do
+        let deep = Tui.teachForward t0 >>= Tui.teachForward
+        fmap (at . Tui.teachPrevItem) deep `shouldBe` Just (sid 1, Tui.Composition)
+        fmap (at . Tui.teachPrevItem . Tui.teachPrevItem) deep `shouldBe` Just (sid 2, Tui.Meaning)
+      it "has no cards for an empty batch" $
+        Tui.newTeach [] `shouldBe` Nothing
+
+  describe "a lesson session" $ do
+    let lessons = config0 { Tui.scKind = Tui.Lessons }
+        sd      = data0 { Tui.sdSubjects = [radicalSubj, kanjiSubj] }
+        qs      = [mkQ radicalSubj Tui.QMeaning, mkQ kanjiSubj Tui.QMeaning, mkQ kanjiSubj Tui.QReading]
+        st0     = Tui.initSession lessons sd start0 qs
+        quizzing = Tui.finishTeaching st0
+    it "starts by teaching the items, in the order given" $
+      fmap Tui.tItems (Tui.stTeach st0) `shouldBe` Just [radicalSubj, kanjiSubj]
+    it "has the card's item on screen while teaching, not the first question" $
+      fmap Api.subjId (Tui.onScreenSubject st0) `shouldBe` Just (sid 2)
+    it "has the question on screen once the quiz has begun" $
+      fmap Api.subjId (Tui.onScreenSubject quizzing) `shouldBe` Just (sid 2)
+    it "quizzes every item once teaching is over" $
+      length (upcoming quizzing) `shouldBe` 3
+    it "does not teach a review session" $
+      Tui.stTeach (Tui.initSession config0 sd start0 qs) `shouldBe` Nothing
+    it "hands each item over as soon as it is complete" $
+      Tui.deliversAsCompleted Tui.Lessons `shouldBe` True
+    it "finishes by itself once the quiz is done" $
+      Tui.shouldAutoSubmit (withQueue [] quizzing) `shouldBe` True
+    -- A lesson quiz's misses are part of learning the item.
+    it "never writes its misses into the leech history" $ do
+      let missed = Tui.onQuiz (\qz -> qz { Tui.qzProgress = M.fromList [(sid 1, Tui.Progress True True True 3 2)] }) quizzing
+      Tui.recordableWrongCounts (submitted missed) `shouldBe` Nothing
+      Tui.recordableWrongCounts missed { Tui.stEnqueued = S.fromList [sid 1] } `shouldBe` Nothing
+
   -- Validation for adding a meaning synonym: catch the common mistakes
   -- client-side before any network call, and return the complete new list
   -- WaniKani should store (it replaces the array wholesale).

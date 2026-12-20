@@ -18,6 +18,7 @@ module Tui.State
   , SessionKind(..)
   , Delivery(..)
   , isPractice
+  , isLessons
   , deliversAsCompleted
   , SyncHooks(..)
   , noSync
@@ -26,6 +27,20 @@ module Tui.State
   , SessionOutcome(..)
   , initSession
   , sessionOutcome
+
+    -- Teaching
+  , Section(..)
+  , sections
+  , Teach(..)
+  , newTeach
+  , teachSubject
+  , teachSection
+  , teachForward
+  , teachBack
+  , teachNextItem
+  , teachPrevItem
+  , finishTeaching
+  , onScreenSubject
 
     -- The quiz
   , Quiz(..)
@@ -279,6 +294,79 @@ requeueAfterK k q qs =
   in front ++ [q] ++ back
 
 --------------------------------------------------------------------------------
+-- Teaching (lessons)
+--
+-- Before a lesson batch is quizzed, each item is shown on a card the person
+-- pages through: what it is made of, what it means, how it is read, and
+-- examples. Nothing is typed, so the keys are plain ones.
+--------------------------------------------------------------------------------
+
+data Section = Composition | Meaning | Reading | Examples
+  deriving (Show, Eq, Ord, Enum, Bounded)
+
+-- | The sections an item's card has. A radical has only a meaning; the
+-- rest show what they have something to show for.
+sections :: Api.Subject -> [Section]
+sections s = case Api.subjType s of
+  Api.Radical -> [Meaning]
+  ty ->
+       [ Composition | not (null (Api.subjComponentIds s)) ]
+    ++ [ Meaning ]
+    ++ [ Reading | not (null (acceptedReadings s)) ]
+    ++ [ Examples | hasExamples ty ]
+  where
+    hasExamples Api.Kanji = not (null (Api.subjAmalgamationIds s))
+    hasExamples _         = not (null (Api.subjContextSentences s))
+
+data Teach = Teach
+  { tItems   :: [Api.Subject]  -- ^ in the order they are taught
+  , tItem    :: Int
+  , tSection :: Int            -- ^ index into the current item's 'sections'
+  } deriving (Show, Eq)
+
+newTeach :: [Api.Subject] -> Maybe Teach
+newTeach []    = Nothing
+newTeach items = Just (Teach items 0 0)
+
+teachSubject :: Teach -> Api.Subject
+teachSubject t = tItems t !! tItem t
+
+teachSection :: Teach -> Section
+teachSection t = case drop (tSection t) (sections (teachSubject t)) of
+  (sec : _) -> sec
+  []        -> Meaning
+
+-- | On to the next section, or the next item's first. 'Nothing' past the
+-- last section of the last item: teaching is over and the quiz begins.
+teachForward :: Teach -> Maybe Teach
+teachForward t
+  | tSection t + 1 < length (sections (teachSubject t)) = Just t { tSection = tSection t + 1 }
+  | tItem t + 1 < length (tItems t)                      = Just t { tItem = tItem t + 1, tSection = 0 }
+  | otherwise                                            = Nothing
+
+-- | Back to the previous section, or the previous item's last. Stays put on
+-- the very first.
+teachBack :: Teach -> Teach
+teachBack t
+  | tSection t > 0 = t { tSection = tSection t - 1 }
+  | tItem t > 0    = let i = tItem t - 1
+                     in t { tItem = i, tSection = length (sections (tItems t !! i)) - 1 }
+  | otherwise      = t
+
+-- | Straight to the start of the next item ('Nothing' after the last), or
+-- back to the start of this one, or the one before if already there.
+teachNextItem :: Teach -> Maybe Teach
+teachNextItem t
+  | tItem t + 1 < length (tItems t) = Just t { tItem = tItem t + 1, tSection = 0 }
+  | otherwise                       = Nothing
+
+teachPrevItem :: Teach -> Teach
+teachPrevItem t
+  | tSection t > 0 = t { tSection = 0 }
+  | tItem t > 0    = t { tItem = tItem t - 1, tSection = 0 }
+  | otherwise      = t
+
+--------------------------------------------------------------------------------
 -- Submitting
 --------------------------------------------------------------------------------
 
@@ -354,6 +442,10 @@ data SessionKind
   | LeechPractice
     -- ^ Extra practice on tracked leeches. Nothing goes to WaniKani; the
     -- round is only recorded locally.
+  | Lessons
+    -- ^ New items: each is taught on a card, then the batch is quizzed, and
+    -- an item is started on WaniKani as soon as it has been answered right.
+    -- Misses cost nothing and are not tracked.
   deriving (Show, Eq)
 
 -- | When a review session's results are handed over for sending.
@@ -365,8 +457,14 @@ data Delivery
 isPractice :: SessionKind -> Bool
 isPractice = (== LeechPractice)
 
+-- | Whether each item is handed over the moment it is complete. Always for
+-- lessons: there is nothing to confirm, and an item that was learned should
+-- be started even if the rest of the batch is abandoned.
 deliversAsCompleted :: SessionKind -> Bool
-deliversAsCompleted = (== Reviews AsCompleted)
+deliversAsCompleted k = k == Reviews AsCompleted || k == Lessons
+
+isLessons :: SessionKind -> Bool
+isLessons = (== Lessons)
 
 -- | The TUI's connection to the background review delivery ('SubmitWorker'),
 -- as plain functions so the TUI does not need to know there is a worker.
@@ -439,7 +537,10 @@ data AppEvent
   | SubmitStepped SubmitStep     -- ^ progress of the submission in flight
 
 data AppState = AppState
-  { stQuiz          :: Quiz
+  { stTeach         :: Maybe Teach
+    -- ^ A lesson batch's cards, while they are being shown; 'Nothing' once
+    -- the quiz has begun, and always for reviews.
+  , stQuiz          :: Quiz
   , stKind          :: SessionKind
   , stSubmit        :: SubmitPhase
   , stSubjToAsg     :: M.Map Api.SubjectId Api.Assignment
@@ -485,7 +586,8 @@ data AppState = AppState
 -- very state the program does rather than from a copy of it kept by hand.
 initSession :: StudyConfig -> SessionData -> UTCTime -> [Q] -> AppState
 initSession cfg sd start queue = AppState
-  { stQuiz          = newQuiz (scRequeueAfter cfg) (sdSubjects sd) queue
+  { stTeach         = if scKind cfg == Lessons then newTeach (sdSubjects sd) else Nothing
+  , stQuiz          = newQuiz (scRequeueAfter cfg) (sdSubjects sd) queue
   , stKind          = scKind cfg
   , stSubmit        = NotSubmitted
   , stSubjToAsg     = sdSubjToAsg sd
@@ -510,6 +612,17 @@ initSession cfg sd start queue = AppState
   , stSync          = SW.emptySnapshot
   , stSyncLines     = M.empty
   }
+
+-- | Done with the cards: on to the quiz.
+finishTeaching :: AppState -> AppState
+finishTeaching st = st { stTeach = Nothing }
+
+-- | The item the person is looking at: the card being taught, or the
+-- question being asked. Time is charged to it, and its audio is what plays.
+onScreenSubject :: AppState -> Maybe Api.Subject
+onScreenSubject st = case stTeach st of
+  Just t  -> Just (teachSubject t)
+  Nothing -> qSubject <$> currentQuestion st
 
 sessionOutcome :: AppState -> SessionOutcome
 sessionOutcome st = SessionOutcome (stWantsMore st) (recordableWrongCounts st)
@@ -739,6 +852,9 @@ sessionWrongCounts st =
 -- recorded as such (e.g. so a clean practice round graduates its subjects).
 recordableWrongCounts :: AppState -> Maybe [(Api.SubjectId, Int, Int)]
 recordableWrongCounts st
+  -- A lesson quiz's misses are part of learning the item, not a sign that
+  -- it will not stick; they do not go into the leech history.
+  | isLessons (stKind st)    = Nothing
   | wasSubmitted st          = Just (sessionWrongCounts st)
   -- Abandoned part-way, but some reviews had already been handed over: those
   -- will be recorded, so those items do not come back, and their misses

@@ -54,11 +54,12 @@ spec = describe "Study" $ do
         , Study.sAudioPlayer   = Nothing
         , Study.sAudioAutoplay = False
         , Study.sDelivery      = Tui.AtEnd
+        , Study.sLessonBatch   = Nothing
         }
 
     it "takes what the config file says" $
       settings "batch_size=5\nrequeue_after=3\naudio_player=mpv --really-quiet\naudio_autoplay=true\n" noOptions
-        `shouldBe` Study.Settings 5 3 (Just "mpv --really-quiet") True Tui.AtEnd
+        `shouldBe` Study.Settings 5 3 (Just "mpv --really-quiet") True Tui.AtEnd Nothing
 
     it "lets the command line override the config file" $ do
       let s = settings "batch_size=5\nrequeue_after=3\n" (Cli.StudyOpts (Just 20) (Just 4) False)
@@ -83,6 +84,41 @@ spec = describe "Study" $ do
     it "never sends anything as it goes" $
       Study.sDelivery (settings "submit_as_you_go=true\n") `shouldBe` Tui.AtEnd
 
+  describe "settings for lessons" $ do
+    let settings cfg n = Study.lessonSettings (Config.parseConfig cfg) (Cli.LessonsOpts n)
+    it "leaves the batch size to the WaniKani setting when nothing says otherwise" $
+      Study.sLessonBatch (settings "" Nothing) `shouldBe` Nothing
+    it "takes the config file's" $
+      Study.sLessonBatch (settings "lesson_batch_size=3\n" Nothing) `shouldBe` Just 3
+    it "lets --count override it" $
+      Study.sLessonBatch (settings "lesson_batch_size=3\n" (Just 8)) `shouldBe` Just 8
+    -- The review batch size is a different thing.
+    it "does not take the review batch size for it" $
+      Study.sLessonBatch (settings "batch_size=20\n" Nothing) `shouldBe` Nothing
+
+  describe "choosing lessons" $ do
+    let subj n lvl pos = subject { Api.subjId = Api.SubjectId n, Api.subjLevel = lvl, Api.subjLessonPosition = pos }
+        ids = map (Api.unSubjectId . Api.subjId)
+    it "takes the first ones in WaniKani's order" $
+      ids (Study.chooseLessons 2 [subj 1 5 3, subj 2 4 9, subj 3 5 1, subj 4 4 2]) `shouldBe` [4, 2]
+    it "takes what there is when fewer are waiting" $
+      ids (Study.chooseLessons 10 [subj 1 5 3]) `shouldBe` [1]
+
+  describe "a lesson's line on the Done screen" $ do
+    let asg       = Api.Assignment { Api.asId = Api.AssignmentId 101, Api.asSubjectId = Api.SubjectId 1, Api.asSrsStage = Api.Initiate }
+        asgToInfo = M.fromList [(Api.AssignmentId 101, (subject, asg))]
+        line      = Study.fmtStart asgToInfo (Tui.Submission (Api.AssignmentId 101) 2 1)
+    it "says the item is now in reviews, and leaves the quiz's misses out" $
+      line (Just (SW.Delivered SW.Started)) `shouldBe` "日 (Sun)  started → Apprentice"
+    it "says when it was learned but has not gone out yet" $
+      line Nothing `shouldBe` "日 (Sun)  learned, not sent yet"
+    it "says when WaniKani had already started it" $
+      line (Just SW.AlreadyRecorded) `shouldBe` "日 (Sun)  already started on WaniKani"
+
+  describe "summing up lessons" $
+    it "says how many were started" $
+      Study.submitSummary "Started" (Study.submitTally [Just (SW.Delivered SW.Started)]) `shouldBe` "Started 1"
+
   describe "summing up a submitted batch" $ do
     let guru      = SW.Delivered (SW.Reviewed (Api.ReviewResult Api.Guru 5))
         delivered = replicate 3 (Just guru)
@@ -95,10 +131,10 @@ spec = describe "Study" $ do
         , Study.stDropped = 1, Study.stPending = 2 }
 
     it "says only how many went through when all did" $
-      Study.submitSummary (Study.submitTally delivered) `shouldBe` "Submitted 3"
+      Study.submitSummary "Submitted" (Study.submitTally delivered) `shouldBe` "Submitted 3"
 
     it "says what became of the rest" $
-      Study.submitSummary (Study.submitTally mixed) `shouldBe`
+      Study.submitSummary "Submitted" (Study.submitTally mixed) `shouldBe`
         "Submitted 1 (1 already recorded on WaniKani, 1 refused, kept for next run, \
         \1 refused again and dropped, 2 not sent yet -- saved, retrying)"
 

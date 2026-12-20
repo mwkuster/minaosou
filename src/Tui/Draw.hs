@@ -89,6 +89,16 @@ drawSyncStatus st =
         txt (T.take (sessionWidth - 12) line)
 
 drawQueue :: AppState -> Widget Name
+drawQueue st
+  -- While a lesson batch is being taught: the items, the current one marked.
+  | Just t <- stTeach st =
+      B.borderWithLabel (str "Lessons") $
+        vBox $
+          [ (if i == tItem t then id else withAttr (attrName "hint")) $
+              str ((if i == tItem t then "▸ " else "  ") <> displayItem s)
+          | (i, s) <- zip [0 ..] (tItems t) ]
+          ++ [ padTop (Pad 1) $ withAttr (attrName "hint") $
+                 str ("then a quiz on all " <> show (length (tItems t))) ]
 drawQueue st =
   B.borderWithLabel (str "Queue") $
     vBox
@@ -107,6 +117,7 @@ drawQueueItem sel q =
 
 drawMain :: AppState -> Widget Name
 drawMain st
+  | stOverlay st == NoOverlay, Just t <- stTeach st = drawTeachCard t st
   | stOverlay st == AllInfo =
       case infoQuestion st of
         Just q  -> drawAllInfo q st
@@ -127,7 +138,10 @@ drawMain st
                   case shownDetails st of
                     [] -> []
                     ds -> padTop (Pad 1) (withAttr (attrName "hint")
-                            (str (if isPractice (stKind st) then "--- practice recorded ---" else "--- submitted ---")))
+                            (str (case stKind st of
+                                     LeechPractice -> "--- practice recorded ---"
+                                     Lessons       -> "--- started on WaniKani ---"
+                                     _             -> "--- submitted ---")))
                         : map drawSubmitDetail ds
                 bannerWidgets =
                   [ padTop (Pad 1) (wideTxtWrap msg) | Just msg <- [submitBanner st] ]
@@ -306,7 +320,7 @@ confusionHint st q input =
 -- | The subjects referenced by a list of subject IDs that are actually
 -- present in the loaded subject map (missing/never-fetched ids are dropped).
 lookupSubjects :: AppState -> [Api.SubjectId] -> [Api.Subject]
-lookupSubjects st = mapMaybe (\sid -> M.lookup sid (stAllSubjects st))
+lookupSubjects st = lookupIn (stAllSubjects st)
 
 -- | Component breakdown for a wrong-answer explanation, formatted as
 -- "字 (info, info)" per component — helps explain a wrong answer by showing
@@ -364,17 +378,18 @@ drawAllInfo q st =
       padAll 1 $
         vBox $
              assignSection
-          ++ compSection
-          ++ amalgSection
-          ++ similarSection
+          ++ componentsSection subjects subj
+          ++ usedInSection subjects subj
+          ++ similarSection subjects subj
           ++ [ str ("Meanings:  " <> T.unpack (T.intercalate ", " (Api.subjMeanings subj))) ]
-          ++ readSection
-          ++ mnSection "Meaning mnemonic" (Api.subjMeaningMnemonic subj)
-          ++ mnSection "Reading mnemonic" (Api.subjReadingMnemonic subj)
+          ++ readingsLine subj
+          ++ mnemonicSection "Meaning mnemonic" (Api.subjMeaningMnemonic subj)
+          ++ mnemonicSection "Reading mnemonic" (Api.subjReadingMnemonic subj)
           ++ [ padTop (Pad 1) $
                  hintBox ["Ctrl-a/Esc/Enter=close", "↑↓/j/k=scroll"] ]
   where
     subj      = qSubject q
+    subjects  = stAllSubjects st
     coreLabel = fromMaybe "?" (Api.subjChars subj)
     tagLabel  = " · " <> subjTypeLabel (Api.subjType subj)
 
@@ -389,9 +404,29 @@ drawAllInfo q st =
       ++ [ str ("Missed before: " <> l) | Just l <- [missedLine] ]
       ++ [ str "" ]
 
+--------------------------------------------------------------------------------
+-- What is known about a subject, section by section. Shared by the all-info
+-- overlay and the lesson cards; each takes the subjects loaded around the
+-- batch, not the whole session.
+--------------------------------------------------------------------------------
+
+type Subjects = M.Map Api.SubjectId Api.Subject
+
+-- | The subjects a subject refers to that have been loaded.
+lookupIn :: Subjects -> [Api.SubjectId] -> [Api.Subject]
+lookupIn subjects = mapMaybe (`M.lookup` subjects)
+
+-- | What a subject is built from, as "glyph meaning", with a vocabulary
+-- item's component kanji expanded into their readings and radicals.
+componentsSection :: Subjects -> Api.Subject -> [Widget Name]
+componentsSection subjects subj =
+  case lookupIn subjects (Api.subjComponentIds subj) of
+    [] -> []
+    cs -> str "Components:" : concatMap renderComponent cs ++ [str ""]
+  where
     -- A component kanji is expanded (readings, radical composition) only
-    -- when the subject on screen is a vocabulary item; for a kanji subject
-    -- the components already /are/ its radicals, which need no breakdown.
+    -- when the subject is a vocabulary item; for a kanji subject the
+    -- components already /are/ its radicals, which need no breakdown.
     expandKanji c =
       Api.subjType c == Api.Kanji
       && (Api.subjType subj == Api.Vocabulary || Api.subjType subj == Api.KanaVocabulary)
@@ -405,7 +440,7 @@ drawAllInfo q st =
       | not (expandKanji c) = []
       | otherwise =
           [ maybe m (<> " " <> m) (Api.subjChars r)
-          | r <- lookupSubjects st (Api.subjComponentIds c)
+          | r <- lookupIn subjects (Api.subjComponentIds c)
           , Api.subjType r == Api.Radical
           , m <- take 1 (Api.subjMeanings r)
           ]
@@ -423,51 +458,112 @@ drawAllInfo q st =
          ++ detail "readings" [ r | showKanjiReadings c, r <- Api.subjReadings c ]
          ++ detail "radicals" (kanjiRadicals c)
 
-    compSection =
-      let comps = lookupSubjects st (Api.subjComponentIds subj)
-      in case comps of
-           [] -> []
-           cs -> str "Components:" : concatMap renderComponent cs ++ [str ""]
+-- | One related subject on a line: "glyph (reading)  meaning".
+relatedLine :: Api.Subject -> Widget Name
+relatedLine v =
+  let chars   = T.unpack (fromMaybe "?" (Api.subjChars v))
+      meaning = case Api.subjMeanings v of
+                  (m:_) -> T.unpack m
+                  []    -> "?"
+      rd      = case Api.subjReadings v of
+                  (r:_) -> " (" <> T.unpack r <> ")"
+                  []    -> ""
+  in str ("  " <> chars <> rd <> "  " <> meaning)
 
-    renderAmalgamation v =
-      let chars   = T.unpack (fromMaybe "?" (Api.subjChars v))
-          meaning = case Api.subjMeanings v of
-                      (m:_) -> T.unpack m
-                      []    -> "?"
-          rd      = case Api.subjReadings v of
-                      (r:_) -> " (" <> T.unpack r <> ")"
-                      []    -> ""
-      in str ("  " <> chars <> rd <> "  " <> meaning)
-
-    amalgSection =
-      case Api.subjType subj of
-        Api.Kanji ->
-          let vocabs = lookupSubjects st (Api.subjAmalgamationIds subj)
-          in case vocabs of
-               [] -> []
-               vs -> str "Vocabulary:" : map renderAmalgamation vs ++ [str ""]
-        _ -> []
-
-    similarSection =
-      case Api.subjType subj of
-        Api.Kanji ->
-          let sims = lookupSubjects st (Api.subjVisuallySimilarIds subj)
-          in case sims of
-               [] -> []
-               vs -> str "Visually similar:" : map renderAmalgamation vs ++ [str ""]
-        _ -> []
-
-    readSection =
-      case Api.subjReadings subj of
+-- | The vocabulary a kanji appears in.
+usedInSection :: Subjects -> Api.Subject -> [Widget Name]
+usedInSection subjects subj =
+  case Api.subjType subj of
+    Api.Kanji ->
+      case lookupIn subjects (Api.subjAmalgamationIds subj) of
         [] -> []
-        rs -> [ str ("Readings:  " <> T.unpack (T.intercalate ", " rs)) ]
+        vs -> str "Vocabulary:" : map relatedLine vs ++ [str ""]
+    _ -> []
 
-    mnSection _     Nothing  = []
-    mnSection title (Just t) =
-      [ str ""
-      , withAttr (attrName "hint") (str (title <> ":"))
-      , wideTxtWrap (stripWkTags t)
-      ]
+similarSection :: Subjects -> Api.Subject -> [Widget Name]
+similarSection subjects subj =
+  case Api.subjType subj of
+    Api.Kanji ->
+      case lookupIn subjects (Api.subjVisuallySimilarIds subj) of
+        [] -> []
+        vs -> str "Visually similar:" : map relatedLine vs ++ [str ""]
+    _ -> []
+
+readingsLine :: Api.Subject -> [Widget Name]
+readingsLine subj =
+  case Api.subjReadings subj of
+    [] -> []
+    rs -> [ str ("Readings:  " <> T.unpack (T.intercalate ", " rs)) ]
+
+mnemonicSection :: String -> Maybe Text -> [Widget Name]
+mnemonicSection _     Nothing  = []
+mnemonicSection title (Just t) =
+  [ str ""
+  , withAttr (attrName "hint") (str (title <> ":"))
+  , wideTxtWrap (stripWkTags t)
+  ]
+
+--------------------------------------------------------------------------------
+-- Lesson cards
+--------------------------------------------------------------------------------
+
+drawTeachCard :: Teach -> AppState -> Widget Name
+drawTeachCard t st =
+  B.borderWithLabel (str label) $
+    viewport MainViewport Vertical $
+      padAll 1 $
+        vBox $
+          [ hBox
+              [ withAttr (attrName "bigchar") $ txt (T.pack (displayCore subj))
+              , withAttr (attrName "header") $
+                  txt (" " <> subjTypeLabel (Api.subjType subj) <> " · level " <> T.pack (show (Api.subjLevel subj)))
+              ]
+          , padTop (Pad 1) tabs
+          , padTop (Pad 1) (vBox body)
+          , padTop (Pad 1) $ hintBox $
+              [ "→/Enter=next", "←=back", "n=next item", "b=previous item" ]
+              ++ [ "p=play audio" | not (null (Api.subjAudioUrls subj)), stAudioPlayer st /= Nothing ]
+              ++ [ "↑↓=scroll", "Esc=quit" ]
+          ]
+  where
+    subj     = teachSubject t
+    subjects = stAllSubjects st
+    current  = teachSection t
+    label    = "Lesson " <> show (tItem t + 1) <> " of " <> show (length (tItems t))
+               <> (if tItem t + 1 == length (tItems t) then "  ·  then the quiz" else "")
+
+    tabs = hBox
+      [ (if sec == current then withAttr (attrName "header") else withAttr (attrName "hint"))
+          (str (sectionName sec <> "   "))
+      | sec <- sections subj ]
+
+    body = case current of
+      Composition ->
+        componentsSection subjects subj ++ similarSection subjects subj
+      Meaning ->
+           [ withAttr (attrName "ok") $ wideTxtWrap (T.intercalate ", " (Api.subjMeanings subj)) ]
+        ++ [ withAttr (attrName "hint") $ wideTxtWrap ("also accepted: " <> T.intercalate ", " alts)
+           | let alts = Api.subjAuxWhitelist subj, not (null alts) ]
+        ++ [ withAttr (attrName "hint") $ wideTxtWrap (T.intercalate ", " pos)
+           | let pos = Api.subjPartsOfSpeech subj, not (null pos) ]
+        ++ mnemonicSection "Mnemonic" (Api.subjMeaningMnemonic subj)
+        ++ mnemonicSection "Hint" (Api.subjMeaningHint subj)
+      Reading ->
+           [ withAttr (attrName "ok") $ wideTxtWrap (T.intercalate ", " (acceptedReadings subj)) ]
+        ++ mnemonicSection "Mnemonic" (Api.subjReadingMnemonic subj)
+        ++ mnemonicSection "Hint" (Api.subjReadingHint subj)
+      Examples
+        | Api.subjType subj == Api.Kanji -> usedInSection subjects subj
+        | otherwise ->
+            concat
+              [ [ wideTxtWrap ja, withAttr (attrName "hint") (wideTxtWrap en), str "" ]
+              | (ja, en) <- Api.subjContextSentences subj ]
+
+sectionName :: Section -> String
+sectionName Composition = "Composition"
+sectionName Meaning     = "Meaning"
+sectionName Reading     = "Reading"
+sectionName Examples    = "Examples"
 
 drawUserInfo :: AppState -> Widget Name
 drawUserInfo st =
