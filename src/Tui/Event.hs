@@ -2,7 +2,8 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
 module Tui.Event
-  ( handleEvent
+  ( SessionEnv(..)
+  , handleEvent
   , shuffle
   , autoplayIfNeeded
   ) where
@@ -12,76 +13,53 @@ import Tui.State
 import Util (shortErr)
 
 import Brick
-import Brick.BChan (writeBChan)
+import Brick.BChan (BChan, writeBChan)
 import qualified Graphics.Vty as V
 
 import Control.Concurrent (forkIO)
 import Control.Exception (SomeException, try)
 import Control.Monad (unless, void, when)
 import Control.Monad.IO.Class (liftIO)
-import Data.Time (UTCTime, getCurrentTime)
-import qualified Data.Map.Strict as M
+import Data.Bifunctor (first)
+import Data.Time (getCurrentTime)
 import qualified Data.Set as S
 import qualified Data.Text as T
-import qualified SubmitWorker as SW
 import System.Process (spawnProcess)
 import System.Random (randomRIO)
 
--- | How the event layer submits a meaning synonym: the subject, its existing
--- study-material id (if any), and the /complete/ new synonym list.
-type SynonymSubmit =
-  Api.SubjectId -> Maybe Api.StudyMaterialId -> [T.Text] -> IO Api.StudyMaterial
+-- | What the handlers need besides the state: the session's actions, and the
+-- channel a background action reports back on. One value passed to all of
+-- them, where there used to be four callbacks in a fixed order and the
+-- channel kept in the state.
+data SessionEnv = SessionEnv
+  { envIO   :: SessionIO
+  , envChan :: BChan AppEvent
+  }
 
--- | How the event layer submits a batch: given somewhere to report progress
--- and the reviews, it comes back with what to show on the Done screen.
-type BatchSubmit = (SubmitStep -> IO ()) -> [Submission] -> IO SubmitResult
+envSync :: SessionEnv -> SyncHooks
+envSync = sioSync . envIO
 
-handleEvent
-  :: SyncHooks
-  -> IO (UTCTime, Api.Summary)
-  -> BatchSubmit
-  -> SynonymSubmit
-  -> BrickEvent Name AppEvent
-  -> EventM Name AppState ()
-handleEvent hooks _ submitFn _ (AppEvent (SubmitDone result)) = do
-  modify $ \st -> case result of
-    Right r -> st
-      { stMode          = Finished
-      , stBanner        = Just (T.pack (srMessage r))
-      , stError         = Nothing
-      , stHasMore       = srHasMore r
-      , stSubmitDetails = srDetails r
-      , stSubmitProgress = Nothing
-      , stSubmitAttempted = True
-      , stSubmitPartial = srPending r > 0
-      }
-    -- Even a wholesale failure counts as attempted: the answers are either
-    -- recorded or queued in pending_reviews.json for the next run, so their
-    -- misses belong in the leech history either way.
-    Left e -> st
-      { stMode  = Finished
-      , stBanner = Nothing
-      , stError = Just (T.pack ("submit failed: " <> shortErr e))
-      , stSubmitProgress = Nothing
-      , stSubmitAttempted = True
-      , stSubmitPartial = False
-      }
-  pollSync hooks
-  resubmitOnceThrough submitFn
+handleEvent :: SessionEnv -> BrickEvent Name AppEvent -> EventM Name AppState ()
+handleEvent env (AppEvent (SubmitDone result)) = do
+  modify (applySubmitDone (first describe result))
+  pollSync env
+  resubmitOnceThrough env
 -- A synonym that was accepted counts the question correct, which can
 -- complete its item just as an answer can.
-handleEvent hooks _ submitFn _ (AppEvent (SynonymDone result)) =
-  handleSynonymDone result >> handOverCompleted hooks submitFn
-handleEvent _ _ _ _ (AppEvent (SubmitStepped step)) =
-  modify $ \st -> st { stSubmitProgress = applySubmitStep step <$> stSubmitProgress st }
+handleEvent env (AppEvent (SynonymDone result)) = do
+  modify (applySynonymDone (first describe result))
+  resetMainScroll
+  handOverCompleted env
+handleEvent _ (AppEvent (SubmitStepped step)) =
+  modify (applySubmitProgress step)
 -- The clock tick doubles as the moment to look at how the background
 -- delivery is doing: often enough for a status line, and it keeps the worker
 -- from ever having to reach into the UI.
-handleEvent hooks _ submitFn _ (AppEvent (Tick now)) = do
+handleEvent env (AppEvent (Tick now)) = do
   modify $ \st -> st { stClock = now }
-  pollSync hooks
-  resubmitOnceThrough submitFn
-handleEvent hooks refreshFn submitFn submitSynonymFn (VtyEvent ev) = do
+  pollSync env
+  resubmitOnceThrough env
+handleEvent env (VtyEvent ev) = do
   st <- get
   -- Whatever was on screen while the user was thinking gets charged the time
   -- this event ends, so it has to be read before the handler runs.
@@ -89,76 +67,81 @@ handleEvent hooks refreshFn submitFn submitSynonymFn (VtyEvent ev) = do
   if stOverlay st /= NoOverlay
     then handleOverlay ev
     else do
-      case stMode st of
-        WrongAnswer _ _     -> handleWrongAnswer hooks refreshFn ev
-        ConfirmSubmit       -> handleConfirm submitFn ev
-        Submitting          -> handleSubmitting ev
-        SynonymEntry _ _    -> handleSynonymEntry submitSynonymFn ev
-        SynonymSubmitting _ -> pure ()                       -- swallow input in flight
-        Finished            -> handleFinished hooks refreshFn submitFn ev
-        _                   -> handleNormal hooks refreshFn ev
+      if quizDone (stQuiz st)
+        then case stSubmit st of
+          Confirming -> handleConfirm env ev
+          InFlight{} -> handleSubmitting ev
+          _          -> handleDone env ev
+        else case qzPhase (stQuiz st) of
+          WrongAnswer _ _     -> handleWrongAnswer env ev
+          SynonymEntry _ _    -> handleSynonymEntry env ev
+          SynonymSubmitting p -> handleSynonymWait p ev
+          _                   -> handleNormal env ev
       autoplayIfNeeded
   accountTime onScreen
-  handOverCompleted hooks submitFn
-handleEvent _ _ _ _ _ = pure ()
+  handOverCompleted env
+handleEvent _ _ = pure ()
+
+describe :: SomeException -> T.Text
+describe = T.pack . shortErr
+
+resetMainScroll :: EventM Name AppState ()
+resetMainScroll = vScrollToBeginning (viewportScroll MainViewport)
+
+-- | Run an action off the event thread and post what came of it.
+background :: SessionEnv -> (Either SomeException a -> AppEvent) -> IO a -> EventM Name AppState ()
+background env report act =
+  void . liftIO . forkIO $ try act >>= writeBChan (envChan env) . report
+
+-- | The ways out of a session, in one place: what "leaving" means is about
+-- to change from ending the program to going back a screen.
+leaveSession :: EventM Name AppState ()
+leaveSession = halt
+
+leaveForNextBatch :: EventM Name AppState ()
+leaveForNextBatch = modify (\st -> st { stWantsMore = True }) >> halt
 
 -- | Read the background delivery's current state into the session.
-pollSync :: SyncHooks -> EventM Name AppState ()
-pollSync hooks = liftIO (shPoll hooks) >>= modify . applySync
+pollSync :: SessionEnv -> EventM Name AppState ()
+pollSync env = liftIO (shPoll (envSync env)) >>= modify . applySync
 
--- | The submit result on screen was put together while reviews were still
--- waiting to get through. Once they have, ask for it again: this time it can
--- report every review and say whether there is a next batch.
+-- | Ask for the submit result again once the reviews it listed as waiting
+-- are through; see 'shouldResubmit'.
 --
 -- Checked on every look at the delivery state and when a result arrives,
 -- because the last review can get through on either side of the result that
 -- still lists it as waiting.
-resubmitOnceThrough :: BatchSubmit -> EventM Name AppState ()
-resubmitOnceThrough submitFn = do
+resubmitOnceThrough :: SessionEnv -> EventM Name AppState ()
+resubmitOnceThrough env = do
   st <- get
-  when (stSubmitPartial st && stMode st == Finished && SW.snQueued (stSync st) == 0) $
-    startSubmit submitFn
+  when (shouldResubmit st) (startSubmit env)
 
 -- | @submit_as_you_go@: hand every item that has just been completed to the
--- background delivery, and once the last one is in, submit the batch without
--- waiting to be asked -- there is nothing left to confirm, since the reviews
--- are already on their way.
+-- background delivery, and once the last one is in, submit the batch
+-- ('shouldAutoSubmit').
 --
 -- Runs after every event that can advance the queue rather than inside the
 -- handlers that do, so a new way of completing an item cannot forget it.
-handOverCompleted :: SyncHooks -> BatchSubmit -> EventM Name AppState ()
-handOverCompleted hooks submitFn = do
+handOverCompleted :: SessionEnv -> EventM Name AppState ()
+handOverCompleted env = do
   st <- get
-  when (stSubmitAsYouGo st) $ do
+  when (deliversAsCompleted (stKind st)) $ do
     let ready = completedUnsent st
     unless (null ready) $ do
-      liftIO (mapM_ (shEnqueue hooks . snd) ready)
+      liftIO (mapM_ (shEnqueue (envSync env) . snd) ready)
       put st { stEnqueued = foldr (S.insert . fst) (stEnqueued st) ready }
-      pollSync hooks
-    when (stMode st == Finished && null (stQueue st) && not (stSubmitAttempted st)) $
-      startSubmit submitFn
+      pollSync env
+  st' <- get
+  when (shouldAutoSubmit st') (startSubmit env)
 
 -- | Kick off the batch submission in the background and show its progress.
-startSubmit :: BatchSubmit -> EventM Name AppState ()
-startSubmit submitFn = do
+startSubmit :: SessionEnv -> EventM Name AppState ()
+startSubmit env = do
   st <- get
-  let chan = stSubmitChan st
-      subs = mkSubmissions st
-  put st
-    { stMode   = Submitting
-    , stBanner = Just "Submitting to WaniKani…"
-    , stError  = Nothing
-    , stSubmitProgress = Just (startSubmitProgress (length subs))
-    , stSubmitPartial  = False
-    -- From here every review of the batch is handed over, so quitting
-    -- while they are still going out leaves none of them unaccounted for.
-    , stEnqueued = if stPracticeOnly st
-                     then stEnqueued st
-                     else S.fromList (M.keys (stProgress st))
-    }
-  void $ liftIO $ forkIO $ do
-    r <- try (submitFn (writeBChan chan . SubmitStepped) subs)
-    writeBChan chan (SubmitDone r)
+  let (st', subs) = beginSubmit st
+  put st'
+  background env SubmitDone $
+    sioSubmitBatch (envIO env) (writeBChan (envChan env) . SubmitStepped) subs
 
 -- | While a submission is in flight the only thing to do is leave. That is
 -- safe at any point: every review is in the outbox file before it is sent,
@@ -166,8 +149,8 @@ startSubmit submitFn = do
 handleSubmitting :: V.Event -> EventM Name AppState ()
 handleSubmitting ev =
   case ev of
-    V.EvKey (V.KChar 'q') [V.MCtrl] -> halt
-    V.EvKey V.KEsc []               -> halt
+    V.EvKey (V.KChar 'q') [V.MCtrl] -> leaveSession
+    V.EvKey V.KEsc []               -> leaveSession
     _                               -> pure ()
 
 -- | Close out the interval that just ended: charge it to the item that was on
@@ -191,23 +174,22 @@ autoplayIfNeeded = do
       liftIO $ playAudio (stAudioPlayer st) (qSubject q)
     _ -> pure ()
 
--- | Refresh summary and open the review-schedule overlay. On network error,
--- leave the overlay closed and surface the error in stError instead of
--- letting the exception bubble out and crash the TUI.
-openReviewSchedule :: IO (UTCTime, Api.Summary) -> EventM Name AppState ()
-openReviewSchedule refreshFn = do
-  result <- liftIO (try refreshFn)
+-- | Fetch the review schedule and open its overlay. On network error, leave
+-- the overlay closed and surface the error in stError instead of letting
+-- the exception bubble out and crash the TUI.
+openReviewSchedule :: SessionEnv -> EventM Name AppState ()
+openReviewSchedule env = do
+  result <- liftIO (try (sioRefreshSummary (envIO env)))
   case result of
-    Right (now', summary') ->
+    Right fetched ->
       modify $ \st -> st
-        { stOverlay = ReviewSchedule
-        , stNow     = now'
-        , stSummary = summary'
-        , stError   = Nothing
+        { stOverlay  = ReviewSchedule
+        , stSchedule = Just fetched
+        , stError    = Nothing
         }
     Left (e :: SomeException) ->
       modify $ \st -> st
-        { stError = Just (T.pack ("review schedule unavailable: " <> shortErr e)) }
+        { stError = Just ("review schedule unavailable: " <> describe e) }
 
 handleOverlay :: V.Event -> EventM Name AppState ()
 handleOverlay ev =
@@ -239,27 +221,26 @@ handleOverlay ev =
         Nothing -> pure ()
         Just vp -> vScrollBy (viewportScroll vp) n
 
--- | Ctrl-key actions shared between the Normal and WrongAnswer input modes:
--- override/requeue the current question, play audio, open an overlay or the
--- review schedule, and scroll the current-question viewport. 'Nothing' means
--- the event isn't one of these, so the caller falls through to its
--- mode-specific handling (answer submission vs. requeue-as-wrong, etc).
-handleSharedCtrlKeys :: SyncHooks -> IO (UTCTime, Api.Summary) -> V.Event -> Maybe (EventM Name AppState ())
-handleSharedCtrlKeys hooks refreshFn ev = case ev of
+-- | Settle the question on screen in the given way.
+resolveCurrent :: Resolution -> EventM Name AppState ()
+resolveCurrent how = do
+  st <- get
+  case currentQuestion st of
+    Nothing -> pure ()
+    Just q  -> put (onQuiz (resolve how q) st) >> resetMainScroll
+
+-- | Ctrl-key actions shared between asking a question and showing a wrong
+-- answer: override/requeue the current question, play audio, open an overlay
+-- or the review schedule, and scroll the current-question viewport.
+-- 'Nothing' means the event isn't one of these, so the caller falls through
+-- to its own handling (answer submission vs. requeue-as-wrong, etc).
+handleSharedCtrlKeys :: SessionEnv -> V.Event -> Maybe (EventM Name AppState ())
+handleSharedCtrlKeys env ev = case ev of
   -- Unsent reviews are retried on a timer; this is for not waiting for it.
-  V.EvKey (V.KChar 's') [V.MCtrl] -> Just $ liftIO (shRetryNow hooks) >> pollSync hooks
+  V.EvKey (V.KChar 's') [V.MCtrl] -> Just (retryDelivery env)
 
-  V.EvKey (V.KChar 'o') [V.MCtrl] -> Just $ do
-    st <- get
-    case currentQuestion st of
-      Nothing -> pure ()
-      Just q  -> put (advanceOverride q st) >> resetMainScroll
-
-  V.EvKey (V.KChar 'r') [V.MCtrl] -> Just $ do
-    st <- get
-    case currentQuestion st of
-      Nothing -> pure ()
-      Just q  -> put (requeueOnly q st) >> resetMainScroll
+  V.EvKey (V.KChar 'o') [V.MCtrl] -> Just (resolveCurrent Overridden)
+  V.EvKey (V.KChar 'r') [V.MCtrl] -> Just (resolveCurrent Deferred)
 
   V.EvKey (V.KChar 'p') [V.MCtrl] -> Just $ do
     st <- get
@@ -271,18 +252,19 @@ handleSharedCtrlKeys hooks refreshFn ev = case ev of
     modify $ \st -> st { stOverlay = AllInfo }
   V.EvKey (V.KChar 'u') [V.MCtrl] -> Just $
     modify $ \st -> st { stOverlay = UserInfo }
-  V.EvKey (V.KChar 'v') [V.MCtrl] -> Just $ openReviewSchedule refreshFn
+  V.EvKey (V.KChar 'v') [V.MCtrl] -> Just (openReviewSchedule env)
 
   V.EvKey V.KUp []   -> Just $ vScrollBy (viewportScroll MainViewport) (-1)
   V.EvKey V.KDown [] -> Just $ vScrollBy (viewportScroll MainViewport) 1
 
   _ -> Nothing
-  where
-    resetMainScroll = vScrollToBeginning (viewportScroll MainViewport)
 
-handleWrongAnswer :: SyncHooks -> IO (UTCTime, Api.Summary) -> V.Event -> EventM Name AppState ()
-handleWrongAnswer hooks refreshFn ev =
-  case handleSharedCtrlKeys hooks refreshFn ev of
+retryDelivery :: SessionEnv -> EventM Name AppState ()
+retryDelivery env = liftIO (shRetryNow (envSync env)) >> pollSync env
+
+handleWrongAnswer :: SessionEnv -> V.Event -> EventM Name AppState ()
+handleWrongAnswer env ev =
+  case handleSharedCtrlKeys env ev of
     Just action -> action
     Nothing -> case ev of
       -- Add a meaning synonym to WaniKani (meaning questions only -- WaniKani
@@ -290,40 +272,34 @@ handleWrongAnswer hooks refreshFn ev =
       -- answer just given; the submit itself happens in handleSynonymEntry.
       V.EvKey (V.KChar 'y') [V.MCtrl] -> do
         st <- get
-        case (stMode st, currentQuestion st) of
+        case (qzPhase (stQuiz st), currentQuestion st) of
           (WrongAnswer inp acc, Just q)
             | qKind q == QMeaning ->
-                put st { stMode  = SynonymEntry inp (inp, acc)
-                       , stError = Nothing
-                       , stNotice = Nothing
-                       }
+                put (setPhase (SynonymEntry inp (inp, acc)) st)
+                  { stError = Nothing, stNotice = Nothing }
           _ -> pure ()
 
-      V.EvKey V.KEnter [] -> do
-        st <- get
-        case currentQuestion st of
-          Nothing -> pure ()
-          Just q  -> put (requeueWrong q st) >> resetMainScroll
+      V.EvKey V.KEnter [] -> resolveCurrent Missed
 
-      V.EvKey V.KEsc [] -> do
-        st <- get
-        put st { stMode = Normal } >> resetMainScroll
+      V.EvKey V.KEsc [] ->
+        modify (setPhase Asking) >> resetMainScroll
 
       _ -> pure ()
-  where
-    resetMainScroll = vScrollToBeginning (viewportScroll MainViewport)
+
+setPhase :: QuizPhase -> AppState -> AppState
+setPhase phase = onQuiz (\qz -> qz { qzPhase = phase })
 
 -- | Editing a meaning synonym (see the Ctrl-y case above). Enter validates
--- and, if valid, fires the async add and blocks input until it returns; Esc
--- cancels back to the wrong-answer screen. A validation failure (empty, too
--- long, duplicate, over the cap) is shown without any network call.
-handleSynonymEntry :: SynonymSubmit -> V.Event -> EventM Name AppState ()
-handleSynonymEntry submitSynonymFn ev = do
+-- and, if valid, fires the async add; Esc cancels back to the wrong-answer
+-- screen. A validation failure (empty, too long, duplicate, over the cap)
+-- is shown without any network call.
+handleSynonymEntry :: SessionEnv -> V.Event -> EventM Name AppState ()
+handleSynonymEntry env ev = do
   st <- get
-  case stMode st of
+  case qzPhase (stQuiz st) of
     SynonymEntry buf payload@(inp, acc) -> case ev of
       V.EvKey V.KEsc [] ->
-        put st { stMode = WrongAnswer inp acc, stError = Nothing }
+        put (setPhase (WrongAnswer inp acc) st) { stError = Nothing }
 
       V.EvKey V.KEnter [] ->
         case currentQuestion st of
@@ -335,133 +311,98 @@ handleSynonymEntry submitSynonymFn ev = do
             in case mergeSynonym existing accepted buf of
                  Left reason   -> put st { stError = Just reason }
                  Right newList -> do
-                   let chan  = stSubmitChan st
-                       sid   = Api.subjId subj
-                       mSmId = Api.subjStudyMaterialId subj
-                   put st { stMode   = SynonymSubmitting payload
-                          , stError  = Nothing
-                          , stNotice = Nothing
-                          }
-                   void $ liftIO $ forkIO $ do
-                     r <- try (submitSynonymFn sid mSmId newList)
-                     writeBChan chan (SynonymDone r)
+                   put (setPhase (SynonymSubmitting payload) st)
+                     { stError = Nothing, stNotice = Nothing }
+                   background env SynonymDone $
+                     sioAddSynonym (envIO env)
+                       (Api.subjId subj) (Api.subjStudyMaterialId subj) newList
 
       V.EvKey k [] | k `elem` [V.KBS, V.KDel] ->
-        put st { stMode  = SynonymEntry (if T.null buf then buf else T.init buf) payload
-               , stError = Nothing
-               }
+        put (setPhase (SynonymEntry (if T.null buf then buf else T.init buf) payload) st)
+          { stError = Nothing }
 
       V.EvKey (V.KChar c) [] ->
-        put st { stMode = SynonymEntry (buf <> T.singleton c) payload, stError = Nothing }
+        put (setPhase (SynonymEntry (buf <> T.singleton c) payload) st) { stError = Nothing }
 
       _ -> pure ()
     _ -> pure ()
 
--- | Resolve an in-flight synonym add. On success, record the synonyms locally
--- so the rest of the session accepts them, then count the current question
--- correct (override) and advance. On failure, return to the wrong-answer
--- screen with the error.
-handleSynonymDone :: Either SomeException Api.StudyMaterial -> EventM Name AppState ()
-handleSynonymDone (Right sm) = do
-  st <- get
-  let st' = applyAddedSynonyms (Api.smSubjectId sm) (Api.smMeaningSynonyms sm)
-              (Just (Api.smId sm)) st
-  case currentQuestion st' of
-    Just q  -> put ((advanceOverride q st') { stNotice = Just "✓ synonym added", stError = Nothing })
-    Nothing -> put st' { stMode = Normal, stNotice = Just "✓ synonym added", stError = Nothing }
-  vScrollToBeginning (viewportScroll MainViewport)
-handleSynonymDone (Left e) = do
-  st <- get
-  let (inp, acc) = case stMode st of
-                     SynonymSubmitting p -> p
-                     _                   -> (T.empty, [])
-  put st { stMode  = WrongAnswer inp acc
-         , stError = Just (T.pack ("synonym add failed: " <> shortErr e))
-         }
-
-handleConfirm :: BatchSubmit -> V.Event -> EventM Name AppState ()
-handleConfirm submitFn ev =
+-- | "Adding synonym…" is on screen. The request can take as long as the
+-- network makes it, and this used to ignore every key until it was back --
+-- Esc and Ctrl-q included. Esc now goes back to the wrong answer without
+-- waiting (the synonym is still recorded when it lands; see
+-- 'applySynonymDone'), and Ctrl-q leaves.
+handleSynonymWait :: (T.Text, [String]) -> V.Event -> EventM Name AppState ()
+handleSynonymWait (inp, acc) ev =
   case ev of
-    V.EvKey (V.KChar 'y') [] -> startSubmit submitFn
-    V.EvKey V.KEnter []      -> startSubmit submitFn
-    V.EvKey (V.KChar 'n') [] -> do
-      st <- get
-      put st { stMode = Finished }
+    V.EvKey V.KEsc []               -> modify (setPhase (WrongAnswer inp acc))
+    V.EvKey (V.KChar 'q') [V.MCtrl] -> leaveSession
+    _                               -> pure ()
 
-    V.EvKey V.KEsc [] -> do
-      st <- get
-      put st { stMode = Finished }
-
-    _ -> pure ()
-
-handleFinished :: SyncHooks -> IO (UTCTime, Api.Summary) -> BatchSubmit -> V.Event -> EventM Name AppState ()
-handleFinished hooks refreshFn submitFn ev =
+handleConfirm :: SessionEnv -> V.Event -> EventM Name AppState ()
+handleConfirm env ev =
   case ev of
-    V.EvKey (V.KChar 'q') [V.MCtrl] -> halt
-    V.EvKey V.KEsc []               -> halt
+    V.EvKey (V.KChar 'y') [] -> startSubmit env
+    V.EvKey V.KEnter []      -> startSubmit env
+    V.EvKey (V.KChar 'n') [] -> cancel
+    V.EvKey V.KEsc []        -> cancel
+    _                        -> pure ()
+  where
+    cancel = modify $ \st -> st { stSubmit = NotSubmitted }
+
+-- | The Done screen, when no submission is being confirmed or is in flight.
+handleDone :: SessionEnv -> V.Event -> EventM Name AppState ()
+handleDone env ev =
+  case ev of
+    V.EvKey (V.KChar 'q') [V.MCtrl] -> leaveSession
+    V.EvKey V.KEsc []               -> leaveSession
     V.EvKey (V.KChar 'u') [V.MCtrl] ->
       modify $ \st -> st { stOverlay = UserInfo }
-    V.EvKey (V.KChar 'v') [V.MCtrl] -> openReviewSchedule refreshFn
+    V.EvKey (V.KChar 'v') [V.MCtrl] -> openReviewSchedule env
     V.EvKey (V.KChar 's') [V.MCtrl] -> do
       st <- get
-      case stBanner st of
-        -- Submitted already: what is left to ask for is another try at
-        -- whatever has not got through.
-        Just _  -> liftIO (shRetryNow hooks) >> pollSync hooks
-        Nothing
-          -- Nothing to confirm when the reviews went out as they were
-          -- answered; this is only reached if that submission fell over.
-          | stSubmitAsYouGo st -> startSubmit submitFn
-          | otherwise          -> put st { stMode = ConfirmSubmit }
+      case doneCtrlS st of
+        RetryDelivery -> retryDelivery env
+        SubmitNow     -> startSubmit env
+        AskConfirm    -> put st { stSubmit = Confirming }
     V.EvKey (V.KChar 'n') [V.MCtrl] -> do
       st <- get
-      if stHasMore st
-        then put st { stWantsMore = True } >> halt
-        else pure ()
+      when (hasNextBatch st) leaveForNextBatch
     V.EvKey V.KUp []         -> vScrollBy (viewportScroll DoneViewport) (-1)
     V.EvKey V.KDown []       -> vScrollBy (viewportScroll DoneViewport) 1
     V.EvKey (V.KChar 'k') [] -> vScrollBy (viewportScroll DoneViewport) (-1)
     V.EvKey (V.KChar 'j') [] -> vScrollBy (viewportScroll DoneViewport) 1
     _                               -> pure ()
 
-handleNormal :: SyncHooks -> IO (UTCTime, Api.Summary) -> V.Event -> EventM Name AppState ()
-handleNormal hooks refreshFn ev =
-  case handleSharedCtrlKeys hooks refreshFn ev of
+handleNormal :: SessionEnv -> V.Event -> EventM Name AppState ()
+handleNormal env ev =
+  case handleSharedCtrlKeys env ev of
     Just action -> action
     Nothing -> case ev of
-      V.EvKey (V.KChar 'q') [V.MCtrl] ->
-        halt
-
-      V.EvKey V.KEsc [] ->
-        halt
+      V.EvKey (V.KChar 'q') [V.MCtrl] -> leaveSession
+      V.EvKey V.KEsc []               -> leaveSession
 
       V.EvKey V.KEnter [] -> do
         st <- get
         case currentQuestion st of
           Nothing -> pure ()
           Just q  ->
-            let ans = T.strip (stInput st)
-            in if T.null ans then pure () else put (submitAnswer q ans st) >> resetMainScroll
+            let ans = T.strip (qzInput (stQuiz st))
+            in unless (T.null ans) $
+                 put (onQuiz (answer q ans) st) >> resetMainScroll
 
-      V.EvKey k [] | k `elem` [V.KBS, V.KDel] -> do
-        st <- get
-        put st
-          { stInput = if T.null (stInput st) then T.empty else T.init (stInput st)
-          , stMode  = Normal
+      V.EvKey k [] | k `elem` [V.KBS, V.KDel] ->
+        modify . onQuiz $ \qz -> qz
+          { qzInput = if T.null (qzInput qz) then T.empty else T.init (qzInput qz)
+          , qzPhase = Asking
           }
 
-      V.EvKey (V.KChar c) [] -> do
-        st <- get
-        put st
-          { stInput = stInput st <> T.singleton c
-          , stMode  = Normal
-          , stError = Nothing
-          , stNotice = Nothing
-          }
+      V.EvKey (V.KChar c) [] ->
+        modify $ \st ->
+          (onQuiz (\qz -> qz { qzInput = qzInput qz <> T.singleton c, qzPhase = Asking }) st)
+            { stError = Nothing, stNotice = Nothing }
 
       _ -> pure ()
-  where
-    resetMainScroll = vScrollToBeginning (viewportScroll MainViewport)
 
 -- | Fire-and-forget audio playback via configured external player.
 playAudio :: Maybe String -> Api.Subject -> IO ()

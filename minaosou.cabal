@@ -52,6 +52,7 @@ library
       , Outbox
       , Romaji
       , Srs
+      , Study
       , SubmitWorker
       , Tui
       , Tui.Draw

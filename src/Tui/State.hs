@@ -4,31 +4,57 @@ module Tui.State
   ( -- Types
     Name(..)
   , Overlay(..)
-  , Mode(..)
   , QKind(..)
   , Q(..)
+  , Progress(..)
   , Submission(..)
   , SubmitResult(..)
   , SubmitStep(..)
   , SubmitProgress(..)
+  , SubmitPhase(..)
   , AppEvent(..)
-  , Progress(..)
   , AppState(..)
   , StudyConfig(..)
+  , SessionKind(..)
+  , Delivery(..)
+  , isPractice
+  , deliversAsCompleted
   , SyncHooks(..)
   , noSync
+  , SessionIO(..)
+  , SessionData(..)
+  , SessionOutcome(..)
+  , initSession
+  , sessionOutcome
+
+    -- The quiz
+  , Quiz(..)
+  , QuizPhase(..)
+  , Resolution(..)
+  , newQuiz
+  , quizDone
+  , quizCurrent
+  , resolve
+  , answer
+  , requeueAfterK
 
     -- Session logic
+  , onQuiz
   , currentQuestion
   , infoQuestion
-  , submitAnswer
-  , advanceCorrect
-  , advanceOverride
-  , requeueWrong
-  , requeueOnly
-  , requeueAfterK
-  , mkQueueWidget
   , overlayViewport
+  , submitResult
+  , wasSubmitted
+  , hasNextBatch
+  , submitBanner
+  , beginSubmit
+  , applySubmitDone
+  , applySubmitProgress
+  , shouldResubmit
+  , shouldAutoSubmit
+  , DoneAction(..)
+  , doneCtrlS
+  , applySynonymDone
 
     -- Progress / submissions
   , startSubmitProgress
@@ -96,8 +122,6 @@ import qualified Api
 import qualified Romaji
 import qualified SubmitWorker as SW
 
-import Brick.BChan (BChan)
-import qualified Brick.Widgets.List as L
 import Control.Exception (SomeException)
 import Data.List (intercalate)
 import qualified Data.Map.Strict as M
@@ -108,10 +132,9 @@ import qualified Data.Text as T
 import Data.Time (NominalDiffTime, UTCTime, diffUTCTime, nominalDiffTimeToSeconds)
 import Data.Time.LocalTime (TimeZone)
 import Numeric (showFFloat)
-import qualified Data.Vector as Vec
 
 --------------------------------------------------------------------------------
--- Public data
+-- Questions
 --------------------------------------------------------------------------------
 
 data QKind = QMeaning | QReading
@@ -121,6 +144,143 @@ data Q = Q
   { qSubject :: Api.Subject
   , qKind    :: QKind
   } deriving (Show, Eq)
+
+data Progress = Progress
+  { pMeaningOk     :: Bool
+  , pReadingNeeded :: Bool
+  , pReadingOk     :: Bool
+  , pMeaningWrong  :: Int
+  , pReadingWrong  :: Int
+  } deriving (Show, Eq)
+
+--------------------------------------------------------------------------------
+-- The quiz
+--
+-- Asking a queue of questions until every one has been answered correctly:
+-- the part of a session that knows nothing about batches, submitting or
+-- WaniKani. A review session runs one; so will a lesson.
+--------------------------------------------------------------------------------
+
+-- | Where the question on screen stands.
+data QuizPhase
+  = Asking
+  | WrongAnswer Text [String]  -- ^ what was typed, and what would have been accepted
+  | Feedback Text              -- ^ the previous question's outcome, shown until typing starts
+  | SynonymEntry Text (Text, [String])
+    -- ^ Editing a meaning synonym to add to WaniKani. First field is the
+    -- editable buffer (pre-filled with the answer the user just gave); the
+    -- pair is the 'WrongAnswer' payload to restore on cancel.
+  | SynonymSubmitting (Text, [String])
+    -- ^ The synonym add is in flight. Carries the 'WrongAnswer' payload to
+    -- go back to if it fails or is not waited for.
+  deriving (Show, Eq)
+
+data Quiz = Quiz
+  { qzQueue         :: [Q]       -- ^ still to be answered; the head is on screen
+  , qzInput         :: Text
+  , qzProgress      :: M.Map Api.SubjectId Progress
+  , qzPhase         :: QuizPhase
+  , qzLastCompleted :: Maybe Q   -- ^ last question to leave the queue head
+  , qzRequeueAfter  :: Int
+  , qzCorrect       :: Int       -- ^ answers counted correct, overrides included
+  , qzWrong         :: Int
+  , qzOverridden    :: Int
+  } deriving (Show, Eq)
+
+-- | A quiz about these subjects, asking these questions in this order.
+newQuiz :: Int -> [Api.Subject] -> [Q] -> Quiz
+newQuiz requeueAfter subjects queue = Quiz
+  { qzQueue         = queue
+  , qzInput         = T.empty
+  , qzProgress      = M.fromList [ (Api.subjId s, initProgress s) | s <- subjects ]
+  , qzPhase         = Asking
+  , qzLastCompleted = Nothing
+  , qzRequeueAfter  = requeueAfter
+  , qzCorrect       = 0
+  , qzWrong         = 0
+  , qzOverridden    = 0
+  }
+
+-- | Every question has been answered. This is the one definition of "the
+-- quiz is over": it is not also kept as a phase that could disagree.
+quizDone :: Quiz -> Bool
+quizDone = null . qzQueue
+
+quizCurrent :: Quiz -> Maybe Q
+quizCurrent qz = case qzQueue qz of
+  []      -> Nothing
+  (q : _) -> Just q
+
+-- | What becomes of the question on screen.
+data Resolution
+  = Correct     -- ^ answered correctly
+  | Overridden  -- ^ answered wrongly, and the person says it should count
+  | Missed      -- ^ answered wrongly; comes back later, and counts as a miss
+  | Deferred    -- ^ put off; comes back later, and counts as nothing
+  deriving (Show, Eq)
+
+-- | Take the question off the head of the queue and account for it.
+resolve :: Resolution -> Q -> Quiz -> Quiz
+resolve how q qz = qz
+  { qzQueue         = queue'
+  , qzProgress      = progress'
+  , qzCorrect       = qzCorrect qz + count answered
+  , qzWrong         = qzWrong qz + count (how == Missed)
+  , qzOverridden    = qzOverridden qz + count (how == Overridden)
+  , qzInput         = T.empty
+  , qzPhase         = if null queue' then Asking else Feedback said
+  , qzLastCompleted = Just q
+  }
+  where
+    answered  = how == Correct || how == Overridden
+    rest      = drop 1 (qzQueue qz)
+    queue'
+      | answered  = rest
+      | otherwise = requeueAfterK (qzRequeueAfter qz) q rest
+    progress' = case how of
+      Missed   -> incWrong (qSubject q) (qKind q) (qzProgress qz)
+      Deferred -> qzProgress qz
+      _        -> markOk (qSubject q) (qKind q) (qzProgress qz)
+    said = case how of
+      Correct    -> "✓"
+      Overridden -> "override"
+      _          -> "requeued"
+    count c = if c then 1 else 0 :: Int
+
+-- | Check a typed answer: a correct one resolves the question, a wrong one
+-- is shown next to what would have been accepted. Nothing is counted for a
+-- wrong answer yet -- that happens when the person accepts the miss
+-- ('Missed') rather than overriding it or adding a synonym.
+answer :: Q -> Text -> Quiz -> Quiz
+answer q given qz =
+  let (ok, expected) = checkAnswer q given
+  in if ok
+       then resolve Correct q qz
+       else qz { qzInput = T.empty, qzPhase = WrongAnswer given expected }
+
+-- | Question to display in the all-info overlay. While a wrong answer is on
+-- screen the user is still acting on the current item, so always show that.
+-- Otherwise, if no input has been typed yet for the next question, prefer
+-- the last completed question so the user can review what they just
+-- answered.
+quizInfoQuestion :: Quiz -> Maybe Q
+quizInfoQuestion qz =
+  case qzPhase qz of
+    WrongAnswer _ _ -> quizCurrent qz
+    _ ->
+      case qzLastCompleted qz of
+        Just q | T.null (qzInput qz) -> Just q
+        _                            -> quizCurrent qz
+
+requeueAfterK :: Int -> Q -> [Q] -> [Q]
+requeueAfterK k q qs =
+  let k' = max 0 k
+      (front, back) = splitAt k' qs
+  in front ++ [q] ++ back
+
+--------------------------------------------------------------------------------
+-- Submitting
+--------------------------------------------------------------------------------
 
 data Submission = Submission
   { subAssignmentId :: Api.AssignmentId
@@ -138,7 +298,7 @@ data SubmitResult = SubmitResult
     -- ^ Reviews handed over but not confirmed by WaniKani when this result
     -- was put together. They are saved and being retried; once they are
     -- through, the TUI asks for the result again.
-  } deriving (Show)
+  } deriving (Show, Eq)
 
 -- | Something that happened in a submission running in the background,
 -- reported as it happens so the TUI can show progress rather than a static
@@ -160,19 +320,53 @@ data SubmitProgress = SubmitProgress
     -- hide the countdown.
   } deriving (Show, Eq)
 
+-- | Where the batch stands once its quiz is over. One value, where there
+-- used to be a mode, a banner whose presence meant "submitted", a progress
+-- field, a result list and three flags to keep in step with each other.
+data SubmitPhase
+  = NotSubmitted
+  | Confirming
+    -- ^ Asked "submit N reviews?" and waiting for the answer.
+  | InFlight SubmitProgress (Maybe SubmitResult)
+    -- ^ A submission is running. The result it replaces, if this is a second
+    -- go, stays on screen until the new one arrives.
+  | Settled SubmitResult
+  | Failed Text
+    -- ^ The submission itself fell over. The reviews are no worse for it:
+    -- they were in the outbox before anything else happened.
+  deriving (Show, Eq)
+
 -- | Session-wide settings for 'Tui.runStudyTui', grouped into one record so
 -- a new setting doesn't grow the function's positional-argument list
--- further and similarly-typed flags (several 'Bool's) can't be swapped by
--- position at a call site.
+-- further and similarly-typed values can't be swapped by position at a call
+-- site.
 data StudyConfig = StudyConfig
   { scRequeueAfter  :: Int
   , scAudioPlayer   :: Maybe String
   , scAudioAutoplay :: Bool
-  , scPracticeOnly  :: Bool
-  , scSubmitAsYouGo :: Bool
-    -- ^ Hand each review to WaniKani as soon as its item is completed,
-    -- instead of all of them at the end of the batch.
+  , scKind          :: SessionKind
   } deriving (Show, Eq)
+
+-- | What a session is for, which decides what its answers lead to.
+data SessionKind
+  = Reviews Delivery
+    -- ^ Reviews that WaniKani asked for; each one is reported back.
+  | LeechPractice
+    -- ^ Extra practice on tracked leeches. Nothing goes to WaniKani; the
+    -- round is only recorded locally.
+  deriving (Show, Eq)
+
+-- | When a review session's results are handed over for sending.
+data Delivery
+  = AtEnd        -- ^ all at once, when the batch is submitted
+  | AsCompleted  -- ^ each as its item is completed (@submit_as_you_go@)
+  deriving (Show, Eq)
+
+isPractice :: SessionKind -> Bool
+isPractice = (== LeechPractice)
+
+deliversAsCompleted :: SessionKind -> Bool
+deliversAsCompleted = (== Reviews AsCompleted)
 
 -- | The TUI's connection to the background review delivery ('SubmitWorker'),
 -- as plain functions so the TUI does not need to know there is a worker.
@@ -191,12 +385,40 @@ data SyncHooks = SyncHooks
 noSync :: SyncHooks
 noSync = SyncHooks (const (pure ())) (pure ()) (pure (SW.emptySnapshot, M.empty))
 
-data Progress = Progress
-  { pMeaningOk     :: Bool
-  , pReadingNeeded :: Bool
-  , pReadingOk     :: Bool
-  , pMeaningWrong  :: Int
-  , pReadingWrong  :: Int
+-- | Everything a session does to the outside world, as one record of
+-- actions. What the session is /about/ is 'SessionData'; this is what it
+-- can /do/.
+data SessionIO = SessionIO
+  { sioSync           :: SyncHooks
+  , sioRefreshSummary :: IO (UTCTime, Api.Summary)
+    -- ^ Fetch the review schedule afresh, for its overlay.
+  , sioSubmitBatch    :: (SubmitStep -> IO ()) -> [Submission] -> IO SubmitResult
+    -- ^ Submit the batch: given somewhere to report progress and the
+    -- reviews, come back with what to show on the Done screen.
+  , sioAddSynonym     :: Api.SubjectId -> Maybe Api.StudyMaterialId -> [Text] -> IO Api.StudyMaterial
+    -- ^ Store a subject's /complete/ new list of meaning synonyms.
+  }
+
+-- | What a session is about.
+data SessionData = SessionData
+  { sdUser        :: Api.User
+  , sdTZ          :: TimeZone
+  , sdSubjects    :: [Api.Subject]
+    -- ^ The items to be asked.
+  , sdAllSubjects :: M.Map Api.SubjectId Api.Subject
+    -- ^ Those and everything shown around them: components, the vocabulary
+    -- a kanji appears in, look-alikes.
+  , sdSubjToAsg   :: M.Map Api.SubjectId Api.Assignment
+  , sdPriorWrong  :: M.Map Api.SubjectId (Int, Int)
+    -- ^ Wrong counts from earlier sessions, for "missed before".
+  }
+
+-- | What a session comes back with.
+data SessionOutcome = SessionOutcome
+  { soWantsMore   :: Bool
+    -- ^ The person asked for the next batch rather than to stop.
+  , soWrongCounts :: Maybe [(Api.SubjectId, Int, Int)]
+    -- ^ See 'recordableWrongCounts'.
   } deriving (Show, Eq)
 
 --------------------------------------------------------------------------------
@@ -209,22 +431,6 @@ data Name = QueueList | InfoViewport | UserViewport | ReviewViewport | DoneViewp
 data Overlay = NoOverlay | AllInfo | UserInfo | ReviewSchedule
   deriving (Show, Eq)
 
-data Mode
-  = Normal
-  | WrongAnswer Text [String]  -- user's input, accepted answers
-  | Feedback Text
-  | ConfirmSubmit
-  | Submitting                 -- background submission in flight; input blocked
-  | Finished
-  | SynonymEntry Text (Text, [String])
-    -- ^ Editing a meaning synonym to add to WaniKani. First field is the
-    -- editable buffer (pre-filled with the answer the user just gave); the
-    -- pair is the 'WrongAnswer' payload to restore on cancel.
-  | SynonymSubmitting (Text, [String])
-    -- ^ The synonym add is in flight; input blocked. Carries the
-    -- 'WrongAnswer' payload to restore if the submission fails.
-  deriving (Show, Eq)
-
 -- | Custom Brick event injected from background threads.
 data AppEvent
   = SubmitDone  (Either SomeException SubmitResult)
@@ -233,29 +439,25 @@ data AppEvent
   | SubmitStepped SubmitStep     -- ^ progress of the submission in flight
 
 data AppState = AppState
-  { stQueue        :: [Q]
-  , stQueueWidget  :: L.List Name Q
-  , stInput        :: Text
-  , stProgress     :: M.Map Api.SubjectId Progress
-  , stSubjToAsg    :: M.Map Api.SubjectId Api.Assignment
-  , stRequeueAfter :: Int
-  , stCorrect      :: Int
-  , stWrong        :: Int
-  , stOverridden   :: Int
-  , stMode         :: Mode
-  , stBanner       :: Maybe Text
-  , stError        :: Maybe Text                       -- transient error message (network etc.)
-  , stNotice       :: Maybe Text                       -- transient positive notice (e.g. "synonym added")
-  , stHasMore      :: Bool
-  , stWantsMore    :: Bool
-  , stAudioPlayer   :: Maybe String                    -- command to play audio (e.g. "mpv --really-quiet")
-  , stSubmitDetails :: [(Api.AssignmentId, String)]    -- per-submission lines shown after submit
-  , stOverlay       :: Overlay                         -- active info overlay
+  { stQuiz          :: Quiz
+  , stKind          :: SessionKind
+  , stSubmit        :: SubmitPhase
+  , stSubjToAsg     :: M.Map Api.SubjectId Api.Assignment
   , stAllSubjects   :: M.Map Api.SubjectId Api.Subject -- full subject map incl. components
+  , stPriorWrong    :: M.Map Api.SubjectId (Int, Int)  -- cross-session wrong counts, read-only this session
+  , stError         :: Maybe Text                      -- transient error message (network etc.)
+  , stNotice        :: Maybe Text                      -- transient positive notice (e.g. "synonym added")
+  , stWantsMore     :: Bool
+  , stAudioPlayer   :: Maybe String                    -- command to play audio (e.g. "mpv --really-quiet")
+  , stAudioAutoplay :: Bool                            -- auto-play reading audio on first appearance (config)
+  , stAutoplayed    :: S.Set Api.SubjectId             -- subjects already auto-played this session
+  , stOverlay       :: Overlay                         -- active info overlay
   , stUser          :: Api.User
-  , stSummary       :: Api.Summary
-  , stNow           :: UTCTime
   , stTZ            :: TimeZone
+  , stSchedule      :: Maybe (UTCTime, Api.Summary)
+    -- ^ The review schedule and when it was fetched. Fetched when its
+    -- overlay is opened, not before: a session used to start by asking for
+    -- one it would replace before ever showing it.
   , stSessionStart  :: UTCTime                         -- when this study session began
   , stClock         :: UTCTime                         -- wall clock, advanced by 'Tick'
   , stSessionEnd    :: Maybe UTCTime
@@ -268,19 +470,6 @@ data AppState = AppState
     -- events goes to whichever item was on screen, so a subject's total
     -- covers both its questions, any wrong-answer screens and overlays, and
     -- each requeued retry.
-  , stSubmitChan    :: BChan AppEvent                  -- background submission notifications
-  , stLastCompleted :: Maybe Q                         -- last question to leave the queue head
-  , stPriorWrong    :: M.Map Api.SubjectId (Int, Int)  -- cross-session wrong counts, read-only this session
-  , stAudioAutoplay :: Bool                            -- auto-play reading audio on first appearance (config)
-  , stAutoplayed    :: S.Set Api.SubjectId             -- subjects already auto-played this session
-  , stPracticeOnly  :: Bool                            -- leech practice session: never submitted to WaniKani
-  , stSubmitProgress :: Maybe SubmitProgress           -- set while a submission is in flight
-  , stSubmitAttempted :: Bool
-    -- ^ The user confirmed a submission and it ran to completion (whether
-    -- or not every individual review reached WaniKani -- failures are
-    -- persisted for retry). Gates 'recordableWrongCounts' so an abandoned
-    -- session doesn't write leech counts for reviews nobody recorded.
-  , stSubmitAsYouGo :: Bool                            -- config: send each review as its item completes
   , stEnqueued      :: S.Set Api.SubjectId
     -- ^ Subjects whose review has been handed over for delivery. From then
     -- on it is as good as recorded -- it is on disk and will be sent, this
@@ -288,109 +477,165 @@ data AppState = AppState
   , stSync          :: SW.Snapshot                     -- latest state of the background delivery
   , stSyncLines     :: M.Map Api.AssignmentId String
     -- ^ Done-screen lines of reviews WaniKani has confirmed. Kept apart from
-    -- 'stSubmitDetails' because a review can get through after the submit
-    -- result that lists it as still waiting.
-  , stSubmitPartial :: Bool
-    -- ^ The last submit result left reviews unconfirmed ('srPending').
+    -- the submit result's own lines because a review can get through after
+    -- the result that lists it as still waiting.
   }
+
+-- | The state a session starts in. Pure, so that the tests start from the
+-- very state the program does rather than from a copy of it kept by hand.
+initSession :: StudyConfig -> SessionData -> UTCTime -> [Q] -> AppState
+initSession cfg sd start queue = AppState
+  { stQuiz          = newQuiz (scRequeueAfter cfg) (sdSubjects sd) queue
+  , stKind          = scKind cfg
+  , stSubmit        = NotSubmitted
+  , stSubjToAsg     = sdSubjToAsg sd
+  , stAllSubjects   = sdAllSubjects sd
+  , stPriorWrong    = sdPriorWrong sd
+  , stError         = Nothing
+  , stNotice        = Nothing
+  , stWantsMore     = False
+  , stAudioPlayer   = scAudioPlayer cfg
+  , stAudioAutoplay = scAudioAutoplay cfg
+  , stAutoplayed    = S.empty
+  , stOverlay       = NoOverlay
+  , stUser          = sdUser sd
+  , stTZ            = sdTZ sd
+  , stSchedule      = Nothing
+  , stSessionStart  = start
+  , stClock         = start
+  , stSessionEnd    = Nothing
+  , stLastSample    = start
+  , stSubjTime      = M.empty
+  , stEnqueued      = S.empty
+  , stSync          = SW.emptySnapshot
+  , stSyncLines     = M.empty
+  }
+
+sessionOutcome :: AppState -> SessionOutcome
+sessionOutcome st = SessionOutcome (stWantsMore st) (recordableWrongCounts st)
 
 --------------------------------------------------------------------------------
 -- Session logic
 --------------------------------------------------------------------------------
 
+onQuiz :: (Quiz -> Quiz) -> AppState -> AppState
+onQuiz f st = st { stQuiz = f (stQuiz st) }
+
 currentQuestion :: AppState -> Maybe Q
-currentQuestion st =
-  case stQueue st of
-    []    -> Nothing
-    (q:_) -> Just q
+currentQuestion = quizCurrent . stQuiz
 
--- | Question to display in the all-info overlay. In WrongAnswer mode the
--- user is still acting on the current item, so always show that. Otherwise,
--- if no input has been typed yet for the next question, prefer the last
--- completed question so the user can review what they just answered.
 infoQuestion :: AppState -> Maybe Q
-infoQuestion st =
-  case stMode st of
-    WrongAnswer _ _ -> currentQuestion st
-    _ ->
-      case stLastCompleted st of
-        Just q | T.null (stInput st) -> Just q
-        _                            -> currentQuestion st
+infoQuestion = quizInfoQuestion . stQuiz
 
-submitAnswer :: Q -> Text -> AppState -> AppState
-submitAnswer q answer st =
-  let (ok, expected) = checkAnswer q answer
-  in if ok
-       then advanceCorrect q st
-       else st
-          { stInput = T.empty
-          , stMode  = WrongAnswer answer expected
-          }
+-- | The result on screen: the settled one, or the one a resubmission in
+-- flight is about to replace.
+submitResult :: AppState -> Maybe SubmitResult
+submitResult st = case stSubmit st of
+  Settled r           -> Just r
+  InFlight _ previous -> previous
+  _                   -> Nothing
 
-advanceCorrect :: Q -> AppState -> AppState
-advanceCorrect q st =
-  let prog'  = markOk (qSubject q) (qKind q) (stProgress st)
-      queue' = drop 1 (stQueue st)
-  in st
-     { stQueue         = queue'
-     , stQueueWidget   = mkQueueWidget queue'
-     , stProgress      = prog'
-     , stCorrect       = stCorrect st + 1
-     , stInput         = T.empty
-     , stMode          = if null queue' then Finished else Feedback "✓"
-     , stLastCompleted = Just q
+-- | A submission has run to its end, successfully or not. Even a wholesale
+-- failure counts: the answers are in the outbox and will be sent, so their
+-- misses belong in the leech history either way.
+wasSubmitted :: AppState -> Bool
+wasSubmitted st = case stSubmit st of
+  Settled _           -> True
+  Failed _            -> True
+  InFlight _ (Just _) -> True
+  _                   -> False
+
+-- | Whether the submit result says another batch is waiting.
+hasNextBatch :: AppState -> Bool
+hasNextBatch st = case stSubmit st of
+  Settled r -> srHasMore r
+  _         -> False
+
+-- | The line under the Done screen's figures: the progress of a submission
+-- in flight, or what the last one reported.
+submitBanner :: AppState -> Maybe Text
+submitBanner st = case stSubmit st of
+  InFlight p _ -> Just (submitProgressText (stClock st) p)
+  Settled r    -> Just (T.pack (srMessage r))
+  _            -> Nothing
+
+-- | Start a submission: every review of the batch, and the state that shows
+-- it going out.
+beginSubmit :: AppState -> (AppState, [Submission])
+beginSubmit st =
+  ( st { stSubmit = InFlight (startSubmitProgress (length subs)) (submitResult st)
+       , stError  = Nothing
+       -- From here every review of the batch is handed over, so quitting
+       -- while they are still going out leaves none of them unaccounted
+       -- for.
+       , stEnqueued = if isPractice (stKind st)
+                        then stEnqueued st
+                        else S.fromList (M.keys (qzProgress (stQuiz st)))
+       }
+  , subs )
+  where subs = mkSubmissions st
+
+applySubmitDone :: Either Text SubmitResult -> AppState -> AppState
+applySubmitDone outcome st = case outcome of
+  Right r  -> st { stSubmit = Settled r, stError = Nothing }
+  Left err -> st { stSubmit = Failed ("submit failed: " <> err) }
+
+applySubmitProgress :: SubmitStep -> AppState -> AppState
+applySubmitProgress step st = case stSubmit st of
+  InFlight p previous -> st { stSubmit = InFlight (applySubmitStep step p) previous }
+  _                   -> st
+
+-- | The result on screen was put together while reviews were still waiting
+-- to get through, and they have got through since. Asking again now gives a
+-- result that reports every review and says whether there is a next batch.
+shouldResubmit :: AppState -> Bool
+shouldResubmit st = case stSubmit st of
+  Settled r -> srPending r > 0 && SW.snQueued (stSync st) == 0
+  _         -> False
+
+-- | @submit_as_you_go@: the last item is in, so submit the batch without
+-- waiting to be asked -- there is nothing left to confirm, since the reviews
+-- are already on their way. Once only: a submission that fell over waits
+-- for Ctrl-s.
+shouldAutoSubmit :: AppState -> Bool
+shouldAutoSubmit st =
+  deliversAsCompleted (stKind st) && quizDone (stQuiz st) && stSubmit st == NotSubmitted
+
+-- | What Ctrl-s means on the Done screen.
+data DoneAction
+  = AskConfirm     -- ^ ask "submit N reviews?" first
+  | SubmitNow      -- ^ nothing to confirm; the reviews went out as answered
+  | RetryDelivery  -- ^ submitted already: try the unsent ones again now
+  deriving (Show, Eq)
+
+doneCtrlS :: AppState -> DoneAction
+doneCtrlS st = case stSubmit st of
+  Settled _ -> RetryDelivery
+  _ | deliversAsCompleted (stKind st) -> SubmitNow
+    | otherwise                       -> AskConfirm
+
+-- | Take in the result of adding a synonym on WaniKani.
+--
+-- If the person is still waiting on it, the question it was added for now
+-- counts as answered, as an override. If they did not wait (Esc) and have
+-- moved on, the synonym is still recorded so the rest of the session accepts
+-- it, but nothing on screen is resolved by an answer to an earlier question.
+applySynonymDone :: Either Text Api.StudyMaterial -> AppState -> AppState
+applySynonymDone (Right sm) st =
+  resolved { stNotice = Just "✓ synonym added", stError = Nothing }
+  where
+    st' = applyAddedSynonyms (Api.smSubjectId sm) (Api.smMeaningSynonyms sm) (Just (Api.smId sm)) st
+    resolved = case (qzPhase (stQuiz st'), currentQuestion st') of
+      (SynonymSubmitting _, Just q)
+        | Api.subjId (qSubject q) == Api.smSubjectId sm -> onQuiz (resolve Overridden q) st'
+      (SynonymSubmitting _, Nothing) -> onQuiz (\qz -> qz { qzPhase = Asking }) st'
+      _ -> st'
+applySynonymDone (Left err) st =
+  st { stQuiz  = case qzPhase (stQuiz st) of
+         SynonymSubmitting (inp, acc) -> (stQuiz st) { qzPhase = WrongAnswer inp acc }
+         _                            -> stQuiz st
+     , stError = Just ("synonym add failed: " <> err)
      }
-
-advanceOverride :: Q -> AppState -> AppState
-advanceOverride q st =
-  let prog'  = markOk (qSubject q) (qKind q) (stProgress st)
-      queue' = drop 1 (stQueue st)
-  in st
-     { stQueue         = queue'
-     , stQueueWidget   = mkQueueWidget queue'
-     , stProgress      = prog'
-     , stCorrect       = stCorrect st + 1
-     , stOverridden    = stOverridden st + 1
-     , stInput         = T.empty
-     , stMode          = if null queue' then Finished else Feedback "override"
-     , stLastCompleted = Just q
-     }
-
-requeueWrong :: Q -> AppState -> AppState
-requeueWrong q st =
-  let prog'  = incWrong (qSubject q) (qKind q) (stProgress st)
-      queue' = requeueAfterK (stRequeueAfter st) q (drop 1 (stQueue st))
-  in st
-     { stQueue         = queue'
-     , stQueueWidget   = mkQueueWidget queue'
-     , stProgress      = prog'
-     , stWrong         = stWrong st + 1
-     , stInput         = T.empty
-     , stMode          = Feedback "requeued"
-     , stLastCompleted = Just q
-     }
-
--- | Requeue without recording a wrong answer (no penalty to wrong counts).
-requeueOnly :: Q -> AppState -> AppState
-requeueOnly q st =
-  let queue' = requeueAfterK (stRequeueAfter st) q (drop 1 (stQueue st))
-  in st
-     { stQueue         = queue'
-     , stQueueWidget   = mkQueueWidget queue'
-     , stInput         = T.empty
-     , stMode          = Feedback "requeued"
-     , stLastCompleted = Just q
-     }
-
-requeueAfterK :: Int -> Q -> [Q] -> [Q]
-requeueAfterK k q qs =
-  let k' = max 0 k
-      (front, back) = splitAt k' qs
-  in front ++ [q] ++ back
-
-mkQueueWidget :: [Q] -> L.List Name Q
-mkQueueWidget qs =
-  L.list QueueList (Vec.fromList qs) 1
 
 -- | The scrollable viewport belonging to an overlay, if it has one.
 -- 'NoOverlay' has none -- expressed as 'Nothing' rather than as an
@@ -435,7 +680,7 @@ mkSubmissions st =
       , subWrongMeaning = pMeaningWrong p
       , subWrongReading = pReadingWrong p
       }
-  | (sid, p) <- M.toList (stProgress st)
+  | (sid, p) <- M.toList (qzProgress (stQuiz st))
   , Just asg <- [M.lookup sid (stSubjToAsg st)]
   , let asgId = Api.asId asg
   ]
@@ -450,7 +695,7 @@ itemComplete p = pMeaningOk p && (not (pReadingNeeded p) || pReadingOk p)
 completedUnsent :: AppState -> [(Api.SubjectId, Submission)]
 completedUnsent st =
   [ (sid, Submission (Api.asId asg) (pMeaningWrong p) (pReadingWrong p))
-  | (sid, p) <- M.toList (stProgress st)
+  | (sid, p) <- M.toList (qzProgress (stQuiz st))
   , itemComplete p
   , not (sid `S.member` stEnqueued st)
   , Just asg <- [M.lookup sid (stSubjToAsg st)]
@@ -460,7 +705,8 @@ completedUnsent st =
 -- replaced by WaniKani's confirmation once there is one.
 shownDetails :: AppState -> [String]
 shownDetails st =
-  [ M.findWithDefault line aid (stSyncLines st) | (aid, line) <- stSubmitDetails st ]
+  [ M.findWithDefault line aid (stSyncLines st)
+  | (aid, line) <- maybe [] srDetails (submitResult st) ]
 
 -- | Whether an item was missed at least once this session, on either of its
 -- questions. An overridden answer is not a miss (that is what the override
@@ -474,7 +720,7 @@ missedItem p = pMeaningWrong p > 0 || pReadingWrong p > 0
 sessionWrongCounts :: AppState -> [(Api.SubjectId, Int, Int)]
 sessionWrongCounts st =
   [ (sid, pMeaningWrong p, pReadingWrong p)
-  | (sid, p) <- M.toList (stProgress st)
+  | (sid, p) <- M.toList (qzProgress (stQuiz st))
   , missedItem p
   ]
 
@@ -493,7 +739,7 @@ sessionWrongCounts st =
 -- recorded as such (e.g. so a clean practice round graduates its subjects).
 recordableWrongCounts :: AppState -> Maybe [(Api.SubjectId, Int, Int)]
 recordableWrongCounts st
-  | stSubmitAttempted st     = Just (sessionWrongCounts st)
+  | wasSubmitted st          = Just (sessionWrongCounts st)
   -- Abandoned part-way, but some reviews had already been handed over: those
   -- will be recorded, so those items do not come back, and their misses
   -- would otherwise be counted nowhere.
@@ -582,11 +828,9 @@ mergeSynonym existing accepted candidate
 applyAddedSynonyms :: Api.SubjectId -> [Text] -> Maybe Api.StudyMaterialId -> AppState -> AppState
 applyAddedSynonyms sid synonyms mSmId st =
   st { stAllSubjects = M.adjust patch sid (stAllSubjects st)
-     , stQueue       = newQueue
-     , stQueueWidget = mkQueueWidget newQueue
+     , stQuiz        = (stQuiz st) { qzQueue = map patchQ (qzQueue (stQuiz st)) }
      }
   where
-    newQueue = map patchQ (stQueue st)
     patchQ q = q { qSubject = patch (qSubject q) }
     patch s
       | Api.subjId s == sid =
@@ -827,7 +1071,7 @@ sessionItemTally :: AppState -> (Int, Int)
 sessionItemTally st =
   ( length (filter (not . missedItem) ps)
   , length (filter missedItem        ps) )
-  where ps = M.elems (stProgress st)
+  where ps = M.elems (qzProgress (stQuiz st))
 
 -- | Share of the session's items that came out clean, from 0 to 1.
 -- The denominator is items, not answers: an item missed twice on the way to
@@ -897,13 +1141,9 @@ submitProgressText now p =
 -- on to the submission banner, if one is showing, so its countdown covers
 -- the reviews the worker is sending for it.
 applySync :: (SW.Snapshot, M.Map Api.AssignmentId String) -> AppState -> AppState
-applySync (snap, confirmed) st = st
-  { stSync = snap
-  , stSyncLines = confirmed
-  , stSubmitProgress = case SW.snResumeAt snap of
-      Just t  -> applySubmitStep (RateLimited t) <$> stSubmitProgress st
-      Nothing -> stSubmitProgress st
-  }
+applySync (snap, confirmed) st =
+  maybe id (applySubmitProgress . RateLimited) (SW.snResumeAt snap)
+    st { stSync = snap, stSyncLines = confirmed }
 
 -- | Whether the background delivery needs the user to know something: a
 -- review is not getting through, or could not be saved.
@@ -971,7 +1211,7 @@ chargeTime msid now st =
 -- instant recorded is the one that sticks.
 freezeClock :: UTCTime -> AppState -> AppState
 freezeClock now st
-  | null (stQueue st), Nothing <- stSessionEnd st = st { stSessionEnd = Just now }
+  | quizDone (stQuiz st), Nothing <- stSessionEnd st = st { stSessionEnd = Just now }
   | otherwise                                     = st
 
 -- | Time charged to each subject the session actually got to, newest totals

@@ -18,6 +18,7 @@ import qualified Graphics.Vty as V
 import Lens.Micro ((^.))
 
 import qualified Data.Map.Strict as M
+import qualified Data.Vector as Vec
 import Data.Maybe (mapMaybe, fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -91,11 +92,12 @@ drawQueue :: AppState -> Widget Name
 drawQueue st =
   B.borderWithLabel (str "Queue") $
     vBox
-      [ L.renderList drawQueueItem True (stQueueWidget st)
+      [ L.renderList drawQueueItem True (L.list QueueList (Vec.fromList queue) 1)
       , padTop (Pad 1) $
           withAttr (attrName "hint") $
-            str ("remaining: " <> show (length (stQueue st)))
+            str ("remaining: " <> show (length queue))
       ]
+  where queue = qzQueue (stQuiz st)
 
 drawQueueItem :: Bool -> Q -> Widget Name
 drawQueueItem sel q =
@@ -118,21 +120,17 @@ drawMain st
         viewport DoneViewport Vertical $
           padAll 1 $
             let confirmWidgets =
-                  case stMode st of
-                    ConfirmSubmit -> [padTop (Pad 1) (drawConfirmSubmit st)]
-                    _             -> []
+                  case stSubmit st of
+                    Confirming -> [padTop (Pad 1) (drawConfirmSubmit st)]
+                    _          -> []
                 detailWidgets =
                   case shownDetails st of
                     [] -> []
                     ds -> padTop (Pad 1) (withAttr (attrName "hint")
-                            (str (if stPracticeOnly st then "--- practice recorded ---" else "--- submitted ---")))
+                            (str (if isPractice (stKind st) then "--- practice recorded ---" else "--- submitted ---")))
                         : map drawSubmitDetail ds
                 bannerWidgets =
-                  case (stMode st, stSubmitProgress st, stBanner st) of
-                    (Submitting, Just p, _) ->
-                      [padTop (Pad 1) (txt (submitProgressText (stClock st) p))]
-                    (_, _, Just msg) -> [padTop (Pad 1) (wideTxtWrap msg)]
-                    _                -> []
+                  [ padTop (Pad 1) (wideTxtWrap msg) | Just msg <- [submitBanner st] ]
                 -- Why reviews are not getting through, in full: the status
                 -- row at the top only has room to say that they are not.
                 syncWidgets =
@@ -145,34 +143,34 @@ drawMain st
                   ]
                 unsent = SW.snQueued (stSync st) + SW.snRefused (stSync st) > 0
                 errorWidgets =
-                  case stError st of
-                    Just msg -> [padTop (Pad 1) (withAttr (attrName "bad") (wideTxtWrap msg))]
-                    Nothing  -> []
+                  [ padTop (Pad 1) (withAttr (attrName "bad") (wideTxtWrap msg))
+                  | msg <- [ e | Failed e <- [stSubmit st] ] ++ maybe [] pure (stError st)
+                  ]
                 noticeWidgets =
                   case stNotice st of
                     Just msg -> [padTop (Pad 1) (withAttr (attrName "ok") (wideTxtWrap msg))]
                     Nothing  -> []
                 breakdownWidgets = drawBreakdown st
                 hintLine =
-                  case stMode st of
-                    ConfirmSubmit ->
+                  case stSubmit st of
+                    Confirming ->
                       hintBox ["y/Enter=confirm", "n/Esc=cancel"]
-                    Submitting ->
+                    InFlight{} ->
                       hintBox ["please wait…", "Esc=quit (unsent reviews are saved and sent next run)"]
-                    _ | Just _ <- stBanner st ->
-                          hintBox $ ["Esc=quit", "Ctrl-u=user", "Ctrl-v=reviews"] ++
-                            [ "Ctrl-s=retry sending now" | unsent ] ++
-                            [ "Ctrl-n=next batch" | stHasMore st ] ++
-                            [ "↑↓/j/k=scroll" | not (null (stSubmitDetails st)) ]
+                    Settled _ ->
+                      hintBox $ ["Esc=quit", "Ctrl-u=user", "Ctrl-v=reviews"] ++
+                        [ "Ctrl-s=retry sending now" | unsent ] ++
+                        [ "Ctrl-n=next batch" | hasNextBatch st ] ++
+                        [ "↑↓/j/k=scroll" | not (null (shownDetails st)) ]
                     _ -> hintBox $
-                           [ if stPracticeOnly st then "Ctrl-s=finish" else "Ctrl-s=submit to WaniKani"
+                           [ if isPractice (stKind st) then "Ctrl-s=finish" else "Ctrl-s=submit to WaniKani"
                            , "Esc=quit", "Ctrl-u=user", "Ctrl-v=reviews"
                            ]
             in vBox
                  ( [ withAttr (attrName "ok") $ str "Session finished."
-                   , str ("correct:     " <> show (stCorrect st))
-                   , str ("wrong:       " <> show (stWrong st))
-                   , str ("overridden:  " <> show (stOverridden st))
+                   , str ("correct:     " <> show (qzCorrect (stQuiz st)))
+                   , str ("wrong:       " <> show (qzWrong (stQuiz st)))
+                   , str ("overridden:  " <> show (qzOverridden (stQuiz st)))
                    ]
                 ++ drawAccuracy st
                 ++ [ str ("submissions: " <> show (length (mkSubmissions st)))
@@ -205,7 +203,7 @@ drawMain st
                 withAttr (attrName "input") $
                   B.borderWithLabel (str "Input") $
                     padAll 1 $
-                      txt (displayInput (qKind q) (stInput st))
+                      txt (displayInput (qKind q) (qzInput (stQuiz st)))
             , padTop (Pad 1) $
                 drawMode st q
             ]
@@ -231,8 +229,8 @@ drawMain st
 
 drawMode :: AppState -> Q -> Widget Name
 drawMode st q =
-  case stMode st of
-    Normal ->
+  case qzPhase (stQuiz st) of
+    Asking ->
       emptyWidget
 
     WrongAnswer input expected ->
@@ -282,8 +280,6 @@ drawMode st q =
 
     SynonymSubmitting _ ->
       withAttr (attrName "header") $ txt "Adding synonym…"
-
-    _ -> emptyWidget
 
 -- | If the current subject is a kanji and the wrong answer given actually
 -- matches one of its visually-similar kanji, name the mix-up explicitly
@@ -350,7 +346,7 @@ drawConfirmSubmit st =
       total = length subs
       withMistakes = length [ () | s <- subs, subWrongMeaning s > 0 || subWrongReading s > 0 ]
       prompt
-        | stPracticeOnly st =
+        | isPractice (stKind st) =
             "Finish practice round of " <> show total <> " items? [y/N]"
         | otherwise =
             "Submit " <> show total <> " reviews to WaniKani? [y/N]"
@@ -488,8 +484,11 @@ drawUserInfo st =
 
 drawReviewSchedule :: AppState -> Widget Name
 drawReviewSchedule st =
-  let rows    = Api.reviewsPerHourNext24 (stNow st) (stSummary st)
-      nowAvail = Api.reviewsAvailableNow (stNow st) (stSummary st)
+  -- The overlay is only opened once the schedule has been fetched; with
+  -- nothing fetched there is nothing to list.
+  let (rows, nowAvail) = case stSchedule st of
+        Just (at, summary) -> (Api.reviewsPerHourNext24 at summary, Api.reviewsAvailableNow at summary)
+        Nothing            -> ([], 0)
       fmtHour utc =
         formatTime defaultTimeLocale "%F %H:00" (utcToLocalTime (stTZ st) utc)
   in B.borderWithLabel (str "Review Schedule") $
@@ -544,7 +543,7 @@ drawBreakdown st =
   where
     perSubject =
       [ (subj, missed, subjectTime st sid)
-      | (sid, p) <- M.toList (stProgress st)
+      | (sid, p) <- M.toList (qzProgress (stQuiz st))
       , Just subj <- [M.lookup sid (stAllSubjects st)]
       , let missed = missedItem p
       ]
@@ -621,7 +620,7 @@ srsIndicator q st =
 
 normalHintWidget :: Q -> AppState -> Widget Name
 normalHintWidget q st =
-  case stMode st of
+  case qzPhase (stQuiz st) of
     WrongAnswer _ _ ->
       hintBox $
         [ "Ctrl-o=override correct", "Ctrl-r=requeue (no penalty)", "Enter=requeue (wrong)" ]
@@ -631,7 +630,7 @@ normalHintWidget q st =
     SynonymEntry _ _ ->
       hintBox [ "Enter=add to WaniKani", "Esc=cancel" ]
     SynonymSubmitting _ ->
-      hintBox [ "please wait…" ]
+      hintBox [ "please wait…", "Esc=back without waiting" ]
     _ ->
       hintBox $
         [ "Enter=submit", "Ctrl-o=override", "Ctrl-r=requeue"

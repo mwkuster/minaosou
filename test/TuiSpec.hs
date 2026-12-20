@@ -6,8 +6,6 @@ import Test.Hspec
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
 import qualified Data.Text as T
-import qualified Data.Vector as Vec
-import qualified Brick.Widgets.List as L
 import Data.Time (UTCTime(..), addUTCTime, fromGregorian, secondsToDiffTime)
 import Data.Time.LocalTime (utc)
 
@@ -91,51 +89,42 @@ vocabSubj = Api.Subject
 mkQ :: Api.Subject -> Tui.QKind -> Tui.Q
 mkQ s k = Tui.Q { Tui.qSubject = s, Tui.qKind = k }
 
--- Bare AppState with only progress/subjToAsg populated (for mkSubmissions)
-stateWith :: M.Map Api.SubjectId Tui.Progress -> M.Map Api.SubjectId Api.Assignment -> Tui.AppState
-stateWith prog subjToAsg = Tui.AppState
-  { Tui.stQueue        = []
-  , Tui.stQueueWidget  = L.list Tui.QueueList (Vec.fromList []) 1
-  , Tui.stInput        = ""
-  , Tui.stProgress     = prog
-  , Tui.stSubjToAsg    = subjToAsg
-  , Tui.stRequeueAfter = 7
-  , Tui.stCorrect      = 0
-  , Tui.stWrong        = 0
-  , Tui.stOverridden   = 0
-  , Tui.stMode         = Tui.Normal
-  , Tui.stBanner       = Nothing
-  , Tui.stError        = Nothing
-  , Tui.stNotice       = Nothing
-  , Tui.stHasMore      = False
-  , Tui.stWantsMore    = False
-  , Tui.stAudioPlayer   = Nothing
-  , Tui.stSubmitDetails = []
-  , Tui.stOverlay       = Tui.NoOverlay
-  , Tui.stAllSubjects   = M.empty
-  , Tui.stUser          = Api.User { Api.userUsername = "test", Api.userLevel = 1, Api.userProfileUrl = "" }
-  , Tui.stSummary       = Api.Summary { Api.summaryReviews = [] }
-  , Tui.stNow           = UTCTime (fromGregorian 2024 1 1) (secondsToDiffTime 0)
-  , Tui.stTZ            = utc
-  , Tui.stSessionStart  = UTCTime (fromGregorian 2024 1 1) (secondsToDiffTime 0)
-  , Tui.stClock         = UTCTime (fromGregorian 2024 1 1) (secondsToDiffTime 0)
-  , Tui.stSessionEnd    = Nothing
-  , Tui.stLastSample    = UTCTime (fromGregorian 2024 1 1) (secondsToDiffTime 0)
-  , Tui.stSubjTime      = M.empty
-  , Tui.stSubmitChan    = error "stSubmitChan: not used in pure tests"
-  , Tui.stLastCompleted = Nothing
-  , Tui.stPriorWrong    = M.empty
-  , Tui.stAudioAutoplay = False
-  , Tui.stAutoplayed    = S.empty
-  , Tui.stPracticeOnly  = False
-  , Tui.stSubmitProgress = Nothing
-  , Tui.stSubmitAttempted = True
-  , Tui.stSubmitAsYouGo = False
-  , Tui.stEnqueued      = S.empty
-  , Tui.stSync          = SW.emptySnapshot
-  , Tui.stSyncLines     = M.empty
-  , Tui.stSubmitPartial = False
+start0 :: UTCTime
+start0 = UTCTime (fromGregorian 2024 1 1) (secondsToDiffTime 0)
+
+config0 :: Tui.StudyConfig
+config0 = Tui.StudyConfig
+  { Tui.scRequeueAfter  = 7
+  , Tui.scAudioPlayer   = Nothing
+  , Tui.scAudioAutoplay = False
+  , Tui.scKind          = Tui.Reviews Tui.AtEnd
   }
+
+data0 :: Tui.SessionData
+data0 = Tui.SessionData
+  { Tui.sdUser        = Api.User { Api.userUsername = "test", Api.userLevel = 1, Api.userProfileUrl = "" }
+  , Tui.sdTZ          = utc
+  , Tui.sdSubjects    = []
+  , Tui.sdAllSubjects = M.empty
+  , Tui.sdSubjToAsg   = M.empty
+  , Tui.sdPriorWrong  = M.empty
+  }
+
+-- | A session as the program starts it ('Tui.initSession'), with nothing
+-- left to ask and only its progress and assignments filled in: enough for
+-- everything that is worked out from those.
+stateWith :: M.Map Api.SubjectId Tui.Progress -> M.Map Api.SubjectId Api.Assignment -> Tui.AppState
+stateWith prog subjToAsg =
+  Tui.onQuiz (\qz -> qz { Tui.qzProgress = prog })
+    (Tui.initSession config0 data0 { Tui.sdSubjToAsg = subjToAsg } start0 [])
+
+-- | A submit result with nothing in it.
+result0 :: Tui.SubmitResult
+result0 = Tui.SubmitResult { Tui.srMessage = "", Tui.srHasMore = False, Tui.srDetails = [], Tui.srPending = 0 }
+
+-- | The same session with its batch submitted.
+submitted :: Tui.AppState -> Tui.AppState
+submitted st = st { Tui.stSubmit = Tui.Settled result0 }
 
 --------------------------------------------------------------------------------
 -- Driving the quiz
@@ -148,51 +137,53 @@ stateWith prog subjToAsg = Tui.AppState
 -- | A session about to ask these questions, in this order.
 quizOf :: Int -> [Tui.Q] -> Tui.AppState
 quizOf requeueAfter qs =
-  (stateWith (M.fromList [ (Api.subjId s, Tui.initProgress s) | s <- map Tui.qSubject qs ]) M.empty)
-    { Tui.stQueue        = qs
-    , Tui.stQueueWidget  = L.list Tui.QueueList (Vec.fromList qs) 1
-    , Tui.stRequeueAfter = requeueAfter
-    }
+  Tui.initSession config0 { Tui.scRequeueAfter = requeueAfter }
+    data0 { Tui.sdSubjects = M.elems (M.fromList [ (Api.subjId s, s) | s <- map Tui.qSubject qs ]) }
+    start0 qs
 
 -- | What the person does with the question in front of them.
 answerWith :: T.Text -> Tui.AppState -> Tui.AppState
-answerWith txt st = onCurrent (\q -> Tui.submitAnswer q txt) st
+answerWith txt = onCurrent (\q -> Tui.answer q txt)
 
 override, acceptMiss, defer :: Tui.AppState -> Tui.AppState
-override   = onCurrent Tui.advanceOverride
-acceptMiss = onCurrent Tui.requeueWrong
-defer      = onCurrent Tui.requeueOnly
+override   = onCurrent (Tui.resolve Tui.Overridden)
+acceptMiss = onCurrent (Tui.resolve Tui.Missed)
+defer      = onCurrent (Tui.resolve Tui.Deferred)
 
-onCurrent :: (Tui.Q -> Tui.AppState -> Tui.AppState) -> Tui.AppState -> Tui.AppState
-onCurrent f st = maybe st (\q -> f q st) (Tui.currentQuestion st)
+onCurrent :: (Tui.Q -> Tui.Quiz -> Tui.Quiz) -> Tui.AppState -> Tui.AppState
+onCurrent f st = maybe st (\q -> Tui.onQuiz (f q) st) (Tui.currentQuestion st)
 
 -- | Where the quiz stands, as the person would describe it.
 data Standing = Asking | ShowingWrong T.Text [String] | Saying T.Text | AllDone
   deriving (Show, Eq)
 
 standing :: Tui.AppState -> Standing
-standing st = case Tui.stMode st of
-  _ | null (Tui.stQueue st) -> AllDone
+standing st = case Tui.qzPhase (Tui.stQuiz st) of
+  _ | Tui.quizDone (Tui.stQuiz st) -> AllDone
   Tui.WrongAnswer given accepted -> ShowingWrong given accepted
   Tui.Feedback msg               -> Saying msg
   _                              -> Asking
 
 -- | The questions still to come, as (subject, kind).
 upcoming :: Tui.AppState -> [(Api.SubjectId, Tui.QKind)]
-upcoming st = [ (Api.subjId (Tui.qSubject q), Tui.qKind q) | q <- Tui.stQueue st ]
+upcoming st = [ (Api.subjId (Tui.qSubject q), Tui.qKind q) | q <- Tui.qzQueue (Tui.stQuiz st) ]
 
 progressOf :: Api.SubjectId -> Tui.AppState -> Tui.Progress
-progressOf s st = Tui.stProgress st M.! s
+progressOf s st = Tui.qzProgress (Tui.stQuiz st) M.! s
 
 -- | Answers counted (correct, wrong, overridden).
 tallies :: Tui.AppState -> (Int, Int, Int)
-tallies st = (Tui.stCorrect st, Tui.stWrong st, Tui.stOverridden st)
+tallies st = (Tui.qzCorrect qz, Tui.qzWrong qz, Tui.qzOverridden qz)
+  where qz = Tui.stQuiz st
 
 typed :: Tui.AppState -> T.Text
-typed = Tui.stInput
+typed = Tui.qzInput . Tui.stQuiz
+
+withQueue :: [Tui.Q] -> Tui.AppState -> Tui.AppState
+withQueue qs = Tui.onQuiz (\qz -> qz { Tui.qzQueue = qs })
 
 typing :: T.Text -> Tui.AppState -> Tui.AppState
-typing txt st = st { Tui.stInput = txt }
+typing txt = Tui.onQuiz (\qz -> qz { Tui.qzInput = txt })
 
 --------------------------------------------------------------------------------
 -- Spec
@@ -264,23 +255,23 @@ spec = do
         stAfter   = stateWith progWrong M.empty
 
     it "records this session's misses once the batch was submitted" $
-      Tui.recordableWrongCounts stAfter { Tui.stSubmitAttempted = True }
+      Tui.recordableWrongCounts (submitted stAfter)
         `shouldBe` Just [(sid 1, 2, 1)]
 
     it "records nothing (Nothing) when abandoned before submitting" $
-      Tui.recordableWrongCounts stAfter { Tui.stSubmitAttempted = False }
+      Tui.recordableWrongCounts stAfter
         `shouldBe` Nothing
 
     it "still reports the raw session counts regardless of submission" $
-      Tui.sessionWrongCounts stAfter { Tui.stSubmitAttempted = False }
+      Tui.sessionWrongCounts stAfter
         `shouldBe` [(sid 1, 2, 1)]
 
     -- Distinct from abandonment: a completed round with no misses is
     -- 'Just []', which still lets applyPracticeSession graduate its subjects.
     it "records an empty (Just []) completed round when nothing was missed" $
       Tui.recordableWrongCounts
-        (stateWith (M.fromList [ (sid 1, Tui.Progress True True True 0 0) ]) M.empty)
-          { Tui.stSubmitAttempted = True } `shouldBe` Just []
+        (submitted (stateWith (M.fromList [ (sid 1, Tui.Progress True True True 0 0) ]) M.empty))
+        `shouldBe` Just []
 
     -- With submit_as_you_go a session abandoned part-way has still handed
     -- over the items completed so far. Those are recorded on WaniKani and do
@@ -291,7 +282,7 @@ spec = do
             , (sid 3, Tui.Progress True True False 1 0)   -- half answered
             ]
           st = (stateWith prog M.empty)
-                 { Tui.stSubmitAttempted = False, Tui.stEnqueued = S.fromList [sid 1] }
+                 { Tui.stEnqueued = S.fromList [sid 1] }
       it "records the misses of the items that went out" $
         Tui.recordableWrongCounts st `shouldBe` Just [(sid 1, 2, 1)]
       it "leaves out the items that will come back" $
@@ -326,7 +317,8 @@ spec = do
 
   describe "shownDetails" $ do
     let st = (stateWith M.empty M.empty)
-               { Tui.stSubmitDetails = [(aid 1, "日  correct (not sent yet)"), (aid 2, "一  correct → Guru")] }
+               { Tui.stSubmit = Tui.Settled result0
+                   { Tui.srDetails = [(aid 1, "日  correct (not sent yet)"), (aid 2, "一  correct → Guru")] } }
     it "shows the submit result's lines as they are" $
       Tui.shownDetails st `shouldBe` ["日  correct (not sent yet)", "一  correct → Guru"]
     it "replaces a line once WaniKani has confirmed the review" $
@@ -398,12 +390,195 @@ spec = do
       Tui.stSyncLines (Tui.applySync (snap, M.fromList [(aid 1, "日  correct → Guru")]) st)
         `shouldBe` M.fromList [(aid 1, "日  correct → Guru")]
     it "passes a rate-limit hold on to the submission banner" $
-      Tui.submitProgressText t0
-        <$> Tui.stSubmitProgress
-              (Tui.applySync (snap, M.empty) st { Tui.stSubmitProgress = Just (Tui.startSubmitProgress 80) })
+      Tui.submitBanner
+        (Tui.applySync (snap, M.empty)
+          st { Tui.stClock = t0, Tui.stSubmit = Tui.InFlight (Tui.startSubmitProgress 80) Nothing })
         `shouldBe` Just "Submitting to WaniKani… 0/80 · rate limit, resuming in 40s"
-    it "leaves the banner alone when no submission is showing" $
-      Tui.stSubmitProgress (Tui.applySync (snap, M.empty) st) `shouldBe` Nothing
+    it "leaves the submit state alone when no submission is in flight" $
+      Tui.stSubmit (Tui.applySync (snap, M.empty) st) `shouldBe` Tui.NotSubmitted
+
+  -- What the Done screen does with a batch. This used to be a mode, a banner
+  -- whose presence meant "submitted", and three flags, updated together in
+  -- the event handlers, where none of it could be tested.
+  describe "submitting a batch" $ do
+    let mkAsg s a = Api.Assignment { Api.asId = a, Api.asSubjectId = s, Api.asSrsStage = Api.Apprentice }
+        asgs  = M.fromList [(sid 1, mkAsg (sid 1) (aid 101)), (sid 2, mkAsg (sid 2) (aid 202))]
+        done  = M.fromList [ (sid 1, Tui.Progress True True True 1 0), (sid 2, Tui.Progress True False False 0 0) ]
+        ofKind kind st = st { Tui.stKind = kind }
+        finished = stateWith done asgs
+        asYouGo  = ofKind (Tui.Reviews Tui.AsCompleted) finished
+        practice = ofKind Tui.LeechPractice finished
+        result   = result0 { Tui.srMessage = "Submitted 2", Tui.srDetails = [(aid 101, "日  incorrect (m:1 r:0) → Guru")] }
+        settled r st = st { Tui.stSubmit = Tui.Settled r }
+        withQueued n st = st { Tui.stSync = SW.emptySnapshot { SW.snQueued = n } }
+
+    describe "a session that has not submitted" $ do
+      it "starts that way" $
+        Tui.stSubmit finished `shouldBe` Tui.NotSubmitted
+      it "does not count as submitted" $
+        Tui.wasSubmitted finished `shouldBe` False
+      it "has nothing to say under the figures and no next batch to offer" $
+        (Tui.submitBanner finished, Tui.hasNextBatch finished) `shouldBe` (Nothing, False)
+
+    describe "starting the submission" $ do
+      let (st, subs) = Tui.beginSubmit finished
+      it "hands over one review per item, with its wrong counts" $
+        subs `shouldBe` [Tui.Submission (aid 101) 1 0, Tui.Submission (aid 202) 0 0]
+      it "shows it going out" $
+        Tui.submitBanner st `shouldBe` Just "Submitting to WaniKani… 0/2"
+      it "counts every item as handed over, so quitting now still records their misses" $ do
+        Tui.stEnqueued st `shouldBe` S.fromList [sid 1, sid 2]
+        Tui.recordableWrongCounts st `shouldBe` Just [(sid 1, 1, 0)]
+      it "hands nothing over for a practice round, which goes nowhere" $
+        Tui.stEnqueued (fst (Tui.beginSubmit practice)) `shouldBe` S.empty
+      it "clears an earlier error" $
+        Tui.stError (fst (Tui.beginSubmit finished { Tui.stError = Just "old" })) `shouldBe` Nothing
+
+    describe "progress while it runs" $ do
+      let st = fst (Tui.beginSubmit finished)
+      it "counts the reviews that have an outcome" $
+        Tui.submitBanner (Tui.applySubmitProgress Tui.ReviewPosted st)
+          `shouldBe` Just "Submitting to WaniKani… 1/2"
+      it "is ignored when nothing is being submitted" $
+        Tui.stSubmit (Tui.applySubmitProgress Tui.ReviewPosted finished) `shouldBe` Tui.NotSubmitted
+
+    describe "the result arriving" $ do
+      let st = Tui.applySubmitDone (Right result) (fst (Tui.beginSubmit finished))
+      it "settles the batch" $
+        Tui.stSubmit st `shouldBe` Tui.Settled result
+      it "shows the result's message and lines" $ do
+        Tui.submitBanner st `shouldBe` Just "Submitted 2"
+        Tui.shownDetails st `shouldBe` ["日  incorrect (m:1 r:0) → Guru"]
+      it "counts as submitted" $
+        Tui.wasSubmitted st `shouldBe` True
+      it "offers the next batch only if the result says there is one" $ do
+        Tui.hasNextBatch st `shouldBe` False
+        Tui.hasNextBatch (settled result { Tui.srHasMore = True } finished) `shouldBe` True
+
+    describe "the submission falling over" $ do
+      let st = Tui.applySubmitDone (Left "boom") (fst (Tui.beginSubmit finished))
+      it "says so" $
+        Tui.stSubmit st `shouldBe` Tui.Failed "submit failed: boom"
+      -- The reviews were in the outbox before anything else happened.
+      it "still counts as submitted for the leech history" $
+        Tui.wasSubmitted st `shouldBe` True
+      it "offers no next batch" $
+        Tui.hasNextBatch st `shouldBe` False
+
+    describe "asking again once waiting reviews are through" $ do
+      let partial = settled result { Tui.srPending = 2 } finished
+      it "waits while reviews are still queued" $
+        Tui.shouldResubmit (withQueued 2 partial) `shouldBe` False
+      it "asks once the queue is empty" $
+        Tui.shouldResubmit (withQueued 0 partial) `shouldBe` True
+      it "does not ask when the result was complete" $
+        Tui.shouldResubmit (settled result finished) `shouldBe` False
+      it "does not ask twice: a submission in flight is not a settled one" $
+        Tui.shouldResubmit (fst (Tui.beginSubmit partial)) `shouldBe` False
+      it "keeps the earlier result on screen while the new one is fetched" $ do
+        let st = fst (Tui.beginSubmit partial)
+        Tui.shownDetails st `shouldBe` ["日  incorrect (m:1 r:0) → Guru"]
+        Tui.wasSubmitted st `shouldBe` True
+
+    describe "submitting without being asked (submit_as_you_go)" $ do
+      it "happens once the last item is in" $
+        Tui.shouldAutoSubmit asYouGo `shouldBe` True
+      it "waits while there are questions left" $
+        Tui.shouldAutoSubmit (withQueue [mkQ kanjiSubj Tui.QMeaning] asYouGo) `shouldBe` False
+      it "does not happen when reviews are submitted at the end" $
+        Tui.shouldAutoSubmit finished `shouldBe` False
+      it "does not happen for a practice round" $
+        Tui.shouldAutoSubmit practice `shouldBe` False
+      it "happens once only" $ do
+        Tui.shouldAutoSubmit (fst (Tui.beginSubmit asYouGo)) `shouldBe` False
+        Tui.shouldAutoSubmit (settled result asYouGo) `shouldBe` False
+      -- Otherwise a submission that keeps failing would be retried on
+      -- every key press.
+      it "does not retry a submission that fell over until asked" $
+        Tui.shouldAutoSubmit (Tui.applySubmitDone (Left "boom") asYouGo) `shouldBe` False
+
+    describe "Ctrl-s on the Done screen" $ do
+      it "asks for confirmation before the first submission" $
+        Tui.doneCtrlS finished `shouldBe` Tui.AskConfirm
+      it "asks for confirmation before finishing a practice round" $
+        Tui.doneCtrlS practice `shouldBe` Tui.AskConfirm
+      it "submits straight away when the reviews already went out as answered" $
+        Tui.doneCtrlS asYouGo `shouldBe` Tui.SubmitNow
+      it "retries unsent reviews once the batch is submitted" $ do
+        Tui.doneCtrlS (settled result finished) `shouldBe` Tui.RetryDelivery
+        Tui.doneCtrlS (settled result asYouGo) `shouldBe` Tui.RetryDelivery
+      it "offers to submit again after a submission fell over" $
+        Tui.doneCtrlS (Tui.applySubmitDone (Left "boom") finished) `shouldBe` Tui.AskConfirm
+
+    describe "what the session reports back" $ do
+      it "says whether the next batch was asked for" $
+        Tui.soWantsMore (Tui.sessionOutcome finished { Tui.stWantsMore = True }) `shouldBe` True
+      it "carries the misses of a submitted batch" $
+        Tui.soWrongCounts (Tui.sessionOutcome (settled result finished)) `shouldBe` Just [(sid 1, 1, 0)]
+      it "carries nothing for a batch that was abandoned" $
+        Tui.soWrongCounts (Tui.sessionOutcome finished) `shouldBe` Nothing
+
+  describe "initSession" $ do
+    let st = Tui.initSession config0 { Tui.scRequeueAfter = 3, Tui.scKind = Tui.LeechPractice }
+               data0 { Tui.sdSubjects = [kanjiSubj, radicalSubj] } start0
+               [mkQ kanjiSubj Tui.QMeaning, mkQ radicalSubj Tui.QMeaning, mkQ kanjiSubj Tui.QReading]
+    it "asks the questions it was given, in order" $
+      upcoming st `shouldBe` [(sid 1, Tui.QMeaning), (sid 2, Tui.QMeaning), (sid 1, Tui.QReading)]
+    it "tracks every item of the batch from nothing" $
+      Tui.qzProgress (Tui.stQuiz st)
+        `shouldBe` M.fromList [(sid 1, Tui.initProgress kanjiSubj), (sid 2, Tui.initProgress radicalSubj)]
+    it "takes its kind and requeue distance from the settings" $
+      (Tui.stKind st, Tui.qzRequeueAfter (Tui.stQuiz st)) `shouldBe` (Tui.LeechPractice, 3)
+    it "starts the clock at the given moment and leaves it running" $
+      (Tui.stSessionStart st, Tui.stSessionEnd st) `shouldBe` (start0, Nothing)
+    it "has fetched no review schedule yet" $
+      Tui.stSchedule st `shouldBe` Nothing
+
+  -- "Adding synonym…" used to ignore every key until WaniKani answered.
+  -- Now that Esc goes back without waiting, the answer can arrive when the
+  -- session has moved on.
+  describe "applySynonymDone" $ do
+    let kM  = mkQ kanjiSubj Tui.QMeaning
+        rM  = mkQ radicalSubj Tui.QMeaning
+        sm  = Api.StudyMaterial
+                { Api.smId = Api.StudyMaterialId 77, Api.smSubjectId = sid 1
+                , Api.smMeaningSynonyms = ["daytime"] }
+        phase p = Tui.onQuiz (\qz -> qz { Tui.qzPhase = p })
+        waiting = phase (Tui.SynonymSubmitting ("daytime", ["Sun", "Day"])) (quizOf 2 [kM, rM])
+        escaped = phase (Tui.WrongAnswer "daytime" ["Sun", "Day"]) (quizOf 2 [kM, rM])
+        movedOn = acceptMiss escaped
+
+    describe "while it is being waited for" $ do
+      let st = Tui.applySynonymDone (Right sm) waiting
+      it "counts the question as answered, as an override" $ do
+        tallies st `shouldBe` (1, 0, 1)
+        progressOf (sid 1) st `shouldBe` Tui.Progress True True False 0 0
+      it "moves on and says the synonym was added" $ do
+        upcoming st `shouldBe` [(sid 2, Tui.QMeaning)]
+        Tui.stNotice st `shouldBe` Just "✓ synonym added"
+
+    describe "after going back without waiting" $ do
+      let st = Tui.applySynonymDone (Right sm) escaped
+      it "does not answer the question on the person's behalf" $ do
+        tallies st `shouldBe` (0, 0, 0)
+        standing st `shouldBe` ShowingWrong "daytime" ["Sun", "Day"]
+      it "still makes the session accept the synonym from then on" $
+        standing (answerWith "daytime" (phase Tui.Asking st)) `shouldBe` Saying "✓"
+
+    it "does not resolve a different question that has since come up" $ do
+      let st = Tui.applySynonymDone (Right sm) movedOn
+      upcoming st `shouldBe` upcoming movedOn
+      tallies st `shouldBe` tallies movedOn
+
+    describe "when WaniKani does not take it" $ do
+      it "goes back to the wrong answer with the reason" $ do
+        let st = Tui.applySynonymDone (Left "HTTP 422") waiting
+        standing st `shouldBe` ShowingWrong "daytime" ["Sun", "Day"]
+        Tui.stError st `shouldBe` Just "synonym add failed: HTTP 422"
+      it "only reports the reason if the person has moved on" $ do
+        let st = Tui.applySynonymDone (Left "HTTP 422") movedOn
+        standing st `shouldBe` standing movedOn
+        Tui.stError st `shouldBe` Just "synonym add failed: HTTP 422"
 
   -- Validation for adding a meaning synonym: catch the common mistakes
   -- client-side before any network call, and return the complete new list
@@ -555,7 +730,7 @@ spec = do
       it "leaves the item incomplete while its other question is open" $
         Tui.itemComplete (progressOf (sid 1) st) `shouldBe` False
       it "remembers it as the question last dealt with" $
-        Tui.stLastCompleted st `shouldBe` Just kM
+        Tui.qzLastCompleted (Tui.stQuiz st) `shouldBe` Just kM
 
     it "accepts a reading typed in romaji" $
       standing (answerWith "nichi" (quizOf 2 [kR, rM])) `shouldBe` Saying "✓"
@@ -660,7 +835,7 @@ spec = do
     let st0 = (quizOf 2 [mkQ kanjiSubj Tui.QMeaning, mkQ radicalSubj Tui.QMeaning, mkQ kanjiSubj Tui.QReading])
                 { Tui.stAllSubjects = M.fromList [(sid 1, kanjiSubj), (sid 2, radicalSubj)] }
         st  = Tui.applyAddedSynonyms (sid 1) ["daytime"] (Just (Api.StudyMaterialId 77)) st0
-        synonymsInQueue x = [ Api.subjUserSynonyms (Tui.qSubject q) | q <- Tui.stQueue x ]
+        synonymsInQueue x = [ Api.subjUserSynonyms (Tui.qSubject q) | q <- Tui.qzQueue (Tui.stQuiz x) ]
     it "makes every question still to come for that item accept the synonym" $
       synonymsInQueue st `shouldBe` [["daytime"], [], ["daytime"]]
     it "lets the synonym answer the question from then on" $
@@ -688,35 +863,25 @@ spec = do
     it "shows the question you got wrong while its answer is on screen" $
       Tui.infoQuestion (answerWith "three" (answerWith "sun" st0)) `shouldBe` Just rM
 
-  describe "requeueOnly" $ do
+  describe "putting a question off (Ctrl-r)" $ do
     let q0   = mkQ kanjiSubj Tui.QMeaning
         qs   = map (\n -> mkQ (kanjiSubj { Api.subjId = sid n }) Tui.QMeaning) [2..4]
-        st0  = (stateWith (M.singleton (sid 1) (Tui.initProgress kanjiSubj)) M.empty)
-                 { Tui.stQueue        = q0 : qs
-                 , Tui.stQueueWidget  = L.list Tui.QueueList (Vec.fromList (q0 : qs)) 1
-                 , Tui.stRequeueAfter = 2
-                 , Tui.stWrong        = 0
-                 }
+        st0  = quizOf 2 (q0 : qs)
 
-    it "does not increment wrong count" $ do
-      let st' = Tui.requeueOnly q0 st0
-      Tui.stWrong st' `shouldBe` 0
+    it "does not count a wrong answer" $
+      tallies (defer st0) `shouldBe` (0, 0, 0)
 
-    it "does not increment pMeaningWrong" $ do
-      let st' = Tui.requeueOnly q0 st0
-      Tui.pMeaningWrong (Tui.stProgress st' M.! sid 1) `shouldBe` 0
+    it "does not count a miss against the item" $
+      Tui.pMeaningWrong (progressOf (sid 1) (defer st0)) `shouldBe` 0
 
-    it "removes item from front of queue" $ do
-      let st' = Tui.requeueOnly q0 st0
-      Api.subjId (Tui.qSubject (head (Tui.stQueue st'))) `shouldBe` sid 2
+    it "takes the question off the front of the queue" $
+      take 1 (map fst (upcoming (defer st0))) `shouldBe` [sid 2]
 
-    it "reinserts item at requeue position" $ do
-      let st' = Tui.requeueOnly q0 st0
-      map (Api.subjId . Tui.qSubject) (Tui.stQueue st') `shouldBe` map sid [2, 3, 1, 4]
+    it "puts it back at the requeue position" $
+      map fst (upcoming (defer st0)) `shouldBe` map sid [2, 3, 1, 4]
 
-    it "clears input" $ do
-      let st' = Tui.requeueOnly q0 st0 { Tui.stInput = "foo" }
-      Tui.stInput st' `shouldBe` ""
+    it "clears what was typed" $
+      typed (defer (typing "foo" st0)) `shouldBe` ""
 
   describe "initProgress" $ do
     it "kanji needs reading" $
@@ -991,11 +1156,11 @@ spec = do
         base = stateWith M.empty M.empty
 
     it "stops the clock when the queue is empty" $
-      Tui.stSessionEnd (Tui.freezeClock (at 30) base { Tui.stQueue = [] })
+      Tui.stSessionEnd (Tui.freezeClock (at 30) (withQueue [] base))
         `shouldBe` Just (at 30)
 
     it "leaves the clock running while questions remain" $
-      Tui.stSessionEnd (Tui.freezeClock (at 30) base { Tui.stQueue = [mkQ kanjiSubj Tui.QMeaning] })
+      Tui.stSessionEnd (Tui.freezeClock (at 30) (withQueue [mkQ kanjiSubj Tui.QMeaning] base))
         `shouldBe` Nothing
 
     it "keeps the first stop time once stopped" $
