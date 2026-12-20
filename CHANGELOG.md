@@ -1,6 +1,6 @@
 # Revision history for minaosou
 
-## Unreleased
+## 1.4.0 -- 2026-12-20
 
 Mostly groundwork: the code was rearranged for what comes next (learning new items, and a home screen), which changes nothing you see. The fixes below came out of going through it.
 
