@@ -562,14 +562,17 @@ drawTeachCard t st =
         | Api.subjType subj == Api.Kanji -> usedInSection subjects subj
         | otherwise ->
             concat
-              [ [ wideTxtWrap (number i <> ja), withAttr (attrName "hint") (wideTxtWrap (indent i <> en)), str "" ]
+              -- The number in a column of its own, so that both the sentence
+              -- and its translation wrap underneath the text, not the number.
+              [ [ hBox [ withAttr (attrName "ok") (txt (number i))
+                       , vBox [ wideTxtWrap ja, withAttr (attrName "hint") (wideTxtWrap en) ] ]
+                , str "" ]
               | (i, (ja, en)) <- zip [1 :: Int ..] (Api.subjContextSentences subj) ]
             ++ [ withAttr (attrName "warn") (str "Set audio_player to hear these read aloud.")
                | NeedsPlayer <- [readAloud st] ]
       where
         reading = case readAloud st of { CanRead _ -> True; _ -> False }
         number i = if reading && i <= 9 then T.pack (show i) <> "  " else ""
-        indent i = if reading && i <= 9 then "   " else ""
 
 sectionName :: Section -> String
 sectionName Composition = "Composition"

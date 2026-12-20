@@ -80,23 +80,79 @@ displayWidth = T.foldl' (\acc c -> acc + safeWcwidth c) 0
 
 -- | Greedy word-wrap to a maximum /display/ width (wide-char aware), for use
 -- where Brick's 'txtWrap' would miscount CJK. Existing newlines are kept as
--- hard breaks (and blank lines preserved); within a paragraph, words are
--- packed by display width. A line that already fits is returned verbatim, so
--- deliberate alignment spacing on short lines is untouched. A single word
--- wider than the limit is left on its own line rather than dropped.
+-- hard breaks (and blank lines preserved). A line that already fits is
+-- returned verbatim, so deliberate alignment spacing on short lines is
+-- untouched.
+--
+-- Lines break at spaces, and also between Japanese characters, which have
+-- no spaces between words: a Japanese sentence used to be one unbreakable
+-- "word" and ran off the edge of the screen. The usual rules for where a
+-- Japanese line may not break are kept: closing punctuation (。、」！ …),
+-- small kana and the long-vowel mark stay with what precedes them, and an
+-- opening bracket stays with what follows. Anything still wider than the
+-- limit on its own (a long URL) is cut at the limit rather than overflowing.
 wrapTextWidth :: Int -> Text -> [Text]
 wrapTextWidth limit = concatMap wrapParagraph . T.splitOn "\n"
   where
     w = max 1 limit
     wrapParagraph para
       | displayWidth para <= w = [para]
-      | otherwise = case T.words para of
+      | otherwise = case concatMap (hardSplit w) (concatMap (pieces w) (spacedWords para)) of
           []     -> [""]
-          (x:xs) -> fill x xs
+          (x:xs) -> fill (snd x) xs
     fill cur [] = [cur]
-    fill cur (y:ys)
-      | displayWidth cur + 1 + displayWidth y <= w = fill (cur <> " " <> y) ys
-      | otherwise                                  = cur : fill y ys
+    fill cur ((spaced, y) : ys)
+      | displayWidth joined <= w = fill joined ys
+      | otherwise                = cur : fill y ys
+      where joined = cur <> (if spaced then " " else "") <> y
+
+-- | The space-separated words of a paragraph, each with whether a space came
+-- before it.
+spacedWords :: Text -> [(Bool, Text)]
+spacedWords para = zip (False : repeat True) (T.words para)
+
+-- | A word as the pieces a line may break between. A word that fits on a
+-- line stays whole -- so a short Japanese word inside English prose is not
+-- split -- and only a wider one (a Japanese sentence, which has no spaces)
+-- is broken between its characters.
+pieces :: Int -> (Bool, Text) -> [(Bool, Text)]
+pieces w (spaced, word)
+  | displayWidth word <= w = [(spaced, word)]
+  | otherwise = case go [] (T.unpack word) of
+      []              -> []
+      ((_, p) : rest) -> (spaced, p) : rest
+  where
+    go cur [] = [ (False, T.pack (reverse cur)) | not (null cur) ]
+    go [] (c : cs) = go [c] cs
+    go cur@(prev : _) (c : cs)
+      | canBreakBetween prev c = (False, T.pack (reverse cur)) : go [c] cs
+      | otherwise              = go (c : cur) cs
+
+-- | Whether a line may break between these two adjacent characters (no
+-- space between them): only next to a wide character, and not before
+-- closing punctuation or after an opening bracket.
+canBreakBetween :: Char -> Char -> Bool
+canBreakBetween a b =
+  (wide a || wide b) && not (b `elem` noBreakBefore) && not (a `elem` noBreakAfter)
+  where wide ch = safeWcwidth ch > 1
+
+noBreakBefore, noBreakAfter :: String
+noBreakBefore = "。、，．・：；！？）」』】〉》〕｝ー々ゝゞヽヾぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ…‥〜!?.,:;)]}"
+noBreakAfter  = "「『（【〈《〔｛([{"
+
+-- | A piece too wide for any line, cut into pieces that fit.
+hardSplit :: Int -> (Bool, Text) -> [(Bool, Text)]
+hardSplit w (spaced, t)
+  | displayWidth t <= w = [(spaced, t)]
+  | otherwise = (spaced, chunk) : hardSplit w (False, rest)
+  where
+    (chunk, rest) = takeWidth (T.unpack t)
+    takeWidth = go 0 []
+      where
+        go _ acc [] = (T.pack (reverse acc), T.empty)
+        go n acc (c : cs)
+          | n + safeWcwidth c > w, not (null acc) = (T.pack (reverse acc), T.pack (c : cs))
+          | otherwise = go (n + safeWcwidth c) (c : acc) cs
 
 -- | One-line, human-readable summary of an exception, short enough to drop
 -- into a TUI line or a log entry.

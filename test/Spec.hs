@@ -988,6 +988,28 @@ utilSpec = describe "Util" $ do
     it "wraps by display width, not code-point count" $
       Util.wrapTextWidth 6 "ab ぜい cd" `shouldBe` ["ab", "ぜい", "cd"]
 
+    -- Japanese has no spaces, so a sentence used to be one unbreakable word
+    -- that ran off the edge of the screen.
+    describe "Japanese" $ do
+      let sentence = "好き嫌いしないの！黒魔術だけじゃなくて白魔術もちゃんと勉強しなさい！"
+          lns = Util.wrapTextWidth 20 sentence
+      it "breaks a sentence between its characters" $ do
+        length lns `shouldSatisfy` (> 1)
+        all ((<= 20) . Util.displayWidth) lns `shouldBe` True
+      it "loses and adds nothing" $
+        T.concat lns `shouldBe` sentence
+      it "does not start a line with closing punctuation or small kana" $
+        [ l | l <- drop 1 lns, Just (c, _) <- [T.uncons l], c `elem` ("。、！」ゃょっー" :: String) ]
+          `shouldBe` []
+      it "keeps an opening bracket with what follows it" $
+        [ l | l <- Util.wrapTextWidth 10 "あいうえおかきく「さしすせそ」", T.isSuffixOf "「" l ] `shouldBe` []
+      it "still breaks English at spaces, not inside words" $
+        Util.wrapTextWidth 12 "I go to school every day." `shouldBe` ["I go to", "school every", "day."]
+      it "puts no space where there was none between Japanese and Latin text" $
+        T.concat (Util.wrapTextWidth 8 "東京でWiFiを使う") `shouldBe` "東京でWiFiを使う"
+      it "cuts a piece too long for any line instead of letting it overflow" $
+        Util.wrapTextWidth 5 "abcdefghijk" `shouldBe` ["abcde", "fghij", "k"]
+
     it "never emits a line wider than the limit (CJK-heavy prose)" $ do
       let mnemonic = "you eat them with a zeiber (ぜい), a German saber. "
                   <> "A fork is just too plain for these extravagant shellfish."
