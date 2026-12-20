@@ -25,6 +25,7 @@ import System.Directory
   , removeDirectoryRecursive )
 import System.FilePath ((</>))
 import qualified Romaji
+import qualified Speech
 import qualified TuiSpec
 import qualified AppSpec
 import qualified SrsSpec
@@ -52,6 +53,7 @@ main = hspec $ do
   forecastCacheSpec
   utilSpec
   jsonStoreSpec
+  speechSpec
 
   describe "groupDigits" $ do
     it "leaves a short number alone" $ Util.groupDigits 42 `shouldBe` "42"
@@ -1008,6 +1010,42 @@ withTempDir act = do
     (createDirectoryIfMissing True dir >> pure dir)
     removeDirectoryRecursive
     act
+
+speechSpec :: Spec
+speechSpec = describe "Speech" $ do
+  let sentence = "学校へ行く。" :: T.Text
+
+  describe "cacheKey" $ do
+    it "is the same for the same command and text" $
+      Speech.cacheKey "say" sentence `shouldBe` Speech.cacheKey "say" sentence
+    it "differs by text" $
+      Speech.cacheKey "say" sentence `shouldNotBe` Speech.cacheKey "say" "学校が好き。"
+    -- Another engine or voice must not replay the old one's recording.
+    it "differs by command" $
+      Speech.cacheKey "say -v 1" sentence `shouldNotBe` Speech.cacheKey "say -v 2" sentence
+
+  describe "synthesizeCached" $ do
+    it "keeps what the command wrote, given the text on its input" $ withTempDir $ \dir -> do
+      path <- Speech.synthesizeCached dir "cat" sentence
+      BS.readFile path >>= (`shouldBe` TE.encodeUtf8 sentence)
+
+    it "runs the command only once per text" $ withTempDir $ \dir -> do
+      let counter = dir </> "runs"
+          command = "echo run >> " <> counter <> "; cat"
+      _ <- Speech.synthesizeCached dir command sentence
+      _ <- Speech.synthesizeCached dir command sentence
+      lines <$> readFile counter >>= (`shouldBe` ["run"])
+
+    it "says why the command failed, in its own words" $ withTempDir $ \dir -> do
+      r <- try (Speech.synthesizeCached dir "echo 'no voice called ono' >&2; exit 3" sentence)
+      either (\(e :: SomeException) -> show e) (const "no failure") r
+        `shouldBe` "user error (tts_command exited with 3: no voice called ono)"
+
+    it "refuses a command that produced no audio, and keeps nothing" $ withTempDir $ \dir -> do
+      r <- try (Speech.synthesizeCached dir "true" sentence)
+      either (\(e :: SomeException) -> take 41 (show e)) (const "no failure") r
+        `shouldBe` "user error (tts_command produced no audio"
+      doesFileExist (dir </> Speech.cacheKey "true" sentence) >>= (`shouldBe` False)
 
 jsonStoreSpec :: Spec
 jsonStoreSpec = describe "JsonStore" $ do

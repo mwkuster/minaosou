@@ -111,6 +111,7 @@ config0 :: Tui.StudyConfig
 config0 = Tui.StudyConfig
   { Tui.scRequeueAfter  = 7
   , Tui.scAudioPlayer   = Nothing
+  , Tui.scTtsCommand    = Nothing
   , Tui.scAudioAutoplay = False
   , Tui.scKind          = Tui.Reviews Tui.AtEnd
   }
@@ -645,6 +646,30 @@ spec = do
         fmap (at . Tui.teachPrevItem . Tui.teachPrevItem) deep `shouldBe` Just (sid 2, Tui.Meaning)
       it "has no cards for an empty batch" $
         Tui.newTeach [] `shouldBe` Nothing
+
+  describe "reading sentences aloud" $ do
+    let vocab = vocabSubj { Api.subjContextSentences = [("学校へ行く。", "I go to school."), ("学校が好き。", "I like school.")] }
+        lessons = config0 { Tui.scKind = Tui.Lessons }
+        onExamples cfg =
+          let st = Tui.initSession cfg data0 { Tui.sdSubjects = [vocab] } start0 []
+              Just t = Tui.stTeach st
+          in st { Tui.stTeach = Just t { Tui.tSection = length (Tui.sections vocab) - 1 } }
+        withBoth  = onExamples lessons { Tui.scTtsCommand = Just "say-it", Tui.scAudioPlayer = Just "mpv" }
+    it "offers the card's sentences, numbered from 1" $
+      Tui.readAloud withBoth `shouldBe` Tui.CanRead ["学校へ行く。", "学校が好き。"]
+    it "reads the sentence a number picks" $ do
+      Tui.sentenceToRead 2 withBoth `shouldBe` Just "学校が好き。"
+      Tui.sentenceToRead 3 withBoth `shouldBe` Nothing
+    -- No command configured means the feature is not wanted: nothing shows.
+    it "is not there without a command" $
+      Tui.readAloud (onExamples lessons { Tui.scAudioPlayer = Just "mpv" }) `shouldBe` Tui.NoReadAloud
+    it "asks for a player when there is a command but nothing to play with" $
+      Tui.readAloud (onExamples lessons { Tui.scTtsCommand = Just "say-it" }) `shouldBe` Tui.NeedsPlayer
+    it "is only on the examples" $ do
+      let onMeaning = withBoth { Tui.stTeach = fmap (\t -> t { Tui.tSection = 1 }) (Tui.stTeach withBoth) }
+      Tui.readAloud onMeaning `shouldBe` Tui.NoReadAloud
+    it "is not there once the quiz has begun" $
+      Tui.readAloud (Tui.finishTeaching withBoth) `shouldBe` Tui.NoReadAloud
 
   describe "a lesson session" $ do
     let lessons = config0 { Tui.scKind = Tui.Lessons }

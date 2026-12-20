@@ -10,6 +10,7 @@ module Tui.Event
   ) where
 
 import qualified Api
+import qualified Speech
 import Tui.State
 import Util (shortErr)
 
@@ -52,6 +53,10 @@ handleEvent env (AppEvent (SynonymDone result)) = do
   modify (applySynonymDone (first describe result))
   resetMainScroll
   handOverCompleted env
+handleEvent _ (AppEvent (SpeechDone result)) =
+  modify $ \st -> case result of
+    Right () -> st { stNotice = Nothing }
+    Left e   -> st { stNotice = Nothing, stError = Just ("read-aloud failed: " <> describe e) }
 handleEvent _ (AppEvent (SubmitStepped step)) =
   modify (applySubmitProgress step)
 -- The clock tick doubles as the moment to look at how the background
@@ -69,7 +74,7 @@ handleEvent env (VtyEvent ev) = do
   if stOverlay st /= NoOverlay
     then handleOverlay ev
     else do
-      if | Just t <- stTeach st -> handleTeaching t ev
+      if | Just t <- stTeach st -> handleTeaching env t ev
          | quizDone (stQuiz st) ->
           case stSubmit st of
             Confirming -> handleConfirm env ev
@@ -231,8 +236,8 @@ handleOverlay ev =
 -- plain ones: forward and back through the sections and items, audio, the
 -- info overlays, and leaving. Past the last section of the last item the
 -- quiz begins.
-handleTeaching :: Teach -> V.Event -> EventM Name AppState ()
-handleTeaching t ev =
+handleTeaching :: SessionEnv -> Teach -> V.Event -> EventM Name AppState ()
+handleTeaching env t ev =
   case ev of
     V.EvKey V.KRight []      -> forward
     V.EvKey (V.KChar 'l') [] -> forward
@@ -245,6 +250,7 @@ handleTeaching t ev =
     V.EvKey (V.KChar 'p') [] -> playTaught
     V.EvKey (V.KChar 'p') [V.MCtrl] -> playTaught
     V.EvKey (V.KChar 'u') []        -> modify $ \st -> st { stOverlay = UserInfo }
+    V.EvKey (V.KChar c) [] | c >= '1', c <= '9' -> readSentence (fromEnum c - fromEnum '0')
     V.EvKey V.KUp []         -> vScrollBy (viewportScroll MainViewport) (-1)
     V.EvKey V.KDown []       -> vScrollBy (viewportScroll MainViewport) 1
     V.EvKey (V.KChar 'k') [] -> vScrollBy (viewportScroll MainViewport) (-1)
@@ -261,6 +267,15 @@ handleTeaching t ev =
     playTaught = do
       st <- get
       liftIO $ playAudio (stAudioPlayer st) (teachSubject t)
+    -- The first time, the engine may take a while: say so, and do it off
+    -- the event thread. After that the recording comes from the cache.
+    readSentence n = do
+      st <- get
+      case (sentenceToRead n st, stTtsCommand st, stAudioPlayer st) of
+        (Just sentence, Just command, Just player) -> do
+          put st { stNotice = Just "reading aloud…", stError = Nothing }
+          background env SpeechDone (Speech.speak player command sentence)
+        _ -> pure ()
 
 -- | Settle the question on screen in the given way.
 resolveCurrent :: Resolution -> EventM Name AppState ()

@@ -55,11 +55,12 @@ spec = describe "Study" $ do
         , Study.sAudioAutoplay = False
         , Study.sDelivery      = Tui.AsCompleted
         , Study.sLessonBatch   = Nothing
+        , Study.sTtsCommand    = Nothing
         }
 
     it "takes what the config file says" $
       settings "batch_size=5\nrequeue_after=3\naudio_player=mpv --really-quiet\naudio_autoplay=true\n" noOptions
-        `shouldBe` Study.Settings 5 3 (Just "mpv --really-quiet") True Tui.AsCompleted Nothing
+        `shouldBe` Study.Settings 5 3 (Just "mpv --really-quiet") True Tui.AsCompleted Nothing Nothing
 
     it "lets the command line override the config file" $ do
       let s = settings "batch_size=5\nrequeue_after=3\n" (Cli.StudyOpts (Just 20) (Just 4) False)
@@ -77,6 +78,11 @@ spec = describe "Study" $ do
 
     it "sends reviews as they are completed when the flag asks for it, whatever the config" $
       Study.sDelivery (settings "submit_as_you_go=false\n" (Cli.StudyOpts Nothing Nothing True)) `shouldBe` Tui.AsCompleted
+
+  it "takes the read-aloud command from the config" $
+    Study.sTtsCommand (Study.reviewSettings (Config.parseConfig "tts_command=~/bin/say -v 3\n")
+                                            (Cli.StudyOpts Nothing Nothing False))
+      `shouldBe` Just "~/bin/say -v 3"
 
   describe "settings for leech practice" $ do
     let settings = Study.practiceSettings . Config.parseConfig

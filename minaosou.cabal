@@ -54,6 +54,7 @@ library
       , JsonStore
       , Outbox
       , Romaji
+      , Speech
       , Srs
       , Study
       , SubmitWorker

@@ -184,6 +184,8 @@ settingsForm cfg = SettingsForm
           (Config.cfgAudioPlayer cfg) "none"
       , Field "audio_autoplay" "Play reading audio automatically" BoolField
           (boolText <$> Config.cfgAudioAutoplay cfg) "no"
+      , Field "tts_command" "Read sentences aloud with" TextField
+          (Config.cfgTtsCommand cfg) "nothing"
       ]
   , sfSel     = 0
   , sfEdit    = Nothing

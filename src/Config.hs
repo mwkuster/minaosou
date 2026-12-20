@@ -48,6 +48,8 @@ data MinaosouConfig = MinaosouConfig
   , cfgAudioAutoplay :: Maybe Bool
   , cfgSubmitAsYouGo :: Maybe Bool
   , cfgLessonBatchSize :: Maybe Int
+  , cfgTtsCommand :: Maybe String
+    -- ^ Reads a lesson's example sentences aloud; unset, they are not.
   } deriving (Show, Eq)
 
 -- Loads ~/.config/minaosou/config (via XDG)
@@ -76,6 +78,7 @@ parseConfig s =
     , cfgAudioAutoplay = lookupBool "audio_autoplay" ls
     , cfgSubmitAsYouGo = lookupBool "submit_as_you_go" ls
     , cfgLessonBatchSize = lookupInt "lesson_batch_size" ls
+    , cfgTtsCommand = lookupKey "tts_command" ls
     }
   where ls = lines s
 
@@ -164,6 +167,7 @@ writeConfigInteractive dir path existing = do
                   (Just (if cfgAudioAutoplay existing == Just True then "y" else "n"))
   lessonBatch <- prompt "Lessons per batch (leave empty to use your WaniKani setting)"
                   (show <$> cfgLessonBatchSize existing)
+  tts        <- prompt "Command to read example sentences aloud (leave empty to disable)" (cfgTtsCommand existing)
   asYouGo    <- prompt "Send each review to WaniKani as soon as its item is completed, instead of at the end of the batch? [Y/n]"
                   (Just (if cfgSubmitAsYouGo existing == Just False then "n" else "y"))
 
@@ -178,6 +182,7 @@ writeConfigInteractive dir path existing = do
         , [lineFor "audio_autoplay" "true"    | autoplayOn]
         , [lineFor "submit_as_you_go" "false" | not (yes asYouGo)]
         , [lineFor "lesson_batch_size" lessonBatch | not (null lessonBatch)]
+        , [lineFor "tts_command" tts | not (null tts)]
         ]
 
   createDirectoryIfMissing True dir

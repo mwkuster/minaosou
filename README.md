@@ -128,6 +128,7 @@ submit_as_you_go=false
 | `audio_player` | — | Command to play audio; URL appended as last argument |
 | `audio_autoplay` | false | Auto-play a vocabulary reading's audio the first time it comes up each session |
 | `lesson_batch_size` | your WaniKani setting | Lessons per batch in `minaosou lessons` |
+| `tts_command` | — | Command that reads a lesson's example sentences aloud: gets the sentence on standard input, writes audio to standard output (played with `audio_player`). Unset, the feature is off. See [contrib/tts](contrib/tts/README.md) |
 | `submit_as_you_go` | true | Send each review to WaniKani as soon as its item is completed, instead of all of them at the end of the batch. See [Submitting as you go](#submitting-as-you-go). Also `minaosou study --submit-as-you-go` for a single run |
 
 The token can also be supplied via the `WANIKANI_API_TOKEN` environment variable or the `--token` flag. Priority: `--token` > env var > config file.
@@ -269,6 +270,7 @@ In a session, `Esc` goes back to Home (or ends the program, when the session was
 | `←` / `h` | Previous section |
 | `n` / `b` | Next item / back to the start of this one (again: the one before) |
 | `p` | Play pronunciation audio |
+| `1`–`9` | Read that example sentence aloud (Examples section, with `tts_command` set) |
 | `↑` / `↓` / `j` / `k` | Scroll |
 | `Esc` / `q` | Leave the lesson (nothing has been started yet) |
 

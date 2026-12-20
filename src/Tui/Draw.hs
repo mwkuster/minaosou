@@ -522,9 +522,13 @@ drawTeachCard t st =
               ]
           , padTop (Pad 1) tabs
           , padTop (Pad 1) (vBox body)
+          , vBox ( [ padTop (Pad 1) (withAttr (attrName "bad") (wideTxtWrap e)) | Just e <- [stError st] ]
+                ++ [ padTop (Pad 1) (withAttr (attrName "ok") (wideTxtWrap n)) | Just n <- [stNotice st] ] )
           , padTop (Pad 1) $ hintBox $
               [ "→/Enter=next", "←=back", "n=next item", "b=previous item" ]
               ++ [ "p=play audio" | not (null (Api.subjAudioUrls subj)), stAudioPlayer st /= Nothing ]
+              ++ [ (if length ss == 1 then "1" else "1-" <> T.pack (show (length ss))) <> "=read aloud"
+                 | CanRead ss <- [readAloud st] ]
               ++ [ "↑↓=scroll", "Esc=back" ]
           ]
   where
@@ -558,8 +562,14 @@ drawTeachCard t st =
         | Api.subjType subj == Api.Kanji -> usedInSection subjects subj
         | otherwise ->
             concat
-              [ [ wideTxtWrap ja, withAttr (attrName "hint") (wideTxtWrap en), str "" ]
-              | (ja, en) <- Api.subjContextSentences subj ]
+              [ [ wideTxtWrap (number i <> ja), withAttr (attrName "hint") (wideTxtWrap (indent i <> en)), str "" ]
+              | (i, (ja, en)) <- zip [1 :: Int ..] (Api.subjContextSentences subj) ]
+            ++ [ withAttr (attrName "warn") (str "Set audio_player to hear these read aloud.")
+               | NeedsPlayer <- [readAloud st] ]
+      where
+        reading = case readAloud st of { CanRead _ -> True; _ -> False }
+        number i = if reading && i <= 9 then T.pack (show i) <> "  " else ""
+        indent i = if reading && i <= 9 then "   " else ""
 
 sectionName :: Section -> String
 sectionName Composition = "Composition"

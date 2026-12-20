@@ -62,6 +62,9 @@ spec = describe "App" $ do
         keyOf sf = S.fKey (S.sfFields sf !! S.sfSel sf)
         selectKey k sf = head [ sf { S.sfSel = i } | (i, f) <- zip [0 ..] (S.sfFields sf), S.fKey f == k ]
 
+    it "lets the read-aloud command be set, and shows when there is none" $ do
+      let f = S.sfFields (selectKey "tts_command" sf0) !! S.sfSel (selectKey "tts_command" sf0)
+      S.fieldShown f `shouldBe` "nothing (default)"
     it "never shows the token" $
       map S.fKey (S.sfFields sf0) `shouldNotContain` ["token"]
     it "shows a value the file sets as it is" $
@@ -71,7 +74,7 @@ spec = describe "App" $ do
         `shouldBe` "7 (default)"
     it "moves the selection within the list" $ do
       keyOf (S.selectField (-1) sf0) `shouldBe` "batch_size"
-      keyOf (S.selectField 100 sf0) `shouldBe` "audio_autoplay"
+      keyOf (S.selectField 100 sf0) `shouldBe` "tts_command"
 
     describe "typing a number" $ do
       let typed :: String -> S.SettingsForm

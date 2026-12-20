@@ -1,0 +1,68 @@
+# Reading example sentences aloud
+
+minaosou can read a lesson's example sentences aloud. It does not speak
+itself: it runs the command set as `tts_command` in
+`~/.config/minaosou/config`, hands it the sentence on standard input, and
+plays whatever audio the command writes to standard output with
+`audio_player`. Each sentence is spoken once and kept in
+`~/.cache/minaosou/speech/`, so a slow engine is waited for only the first
+time. Without `tts_command` the feature is off.
+
+On a lesson card's **Examples** section the sentences are numbered; press
+`1`–`9` to hear one.
+
+Any engine will do, as long as a command can turn text into audio. The script
+here uses voicebox.
+
+## voicebox in Docker
+
+[voicebox](https://github.com/jamiepine/voicebox) is a local speech studio
+bundling several engines; Kokoro and Qwen3-TTS among them speak Japanese, and
+both are Apache-2.0-licensed.
+
+1. Start it:
+
+   ```bash
+   git clone https://github.com/jamiepine/voicebox
+   cd voicebox
+   sudo systemctl enable --now docker
+   docker compose up -d --build        # CPU
+   # AMD GPU (needs ROCm drivers on the host):
+   # docker compose -f docker-compose.yml -f docker-compose.rocm.yml up -d --build
+   ```
+
+   It listens on `http://127.0.0.1:17600` (the container's 17493, published
+   to localhost only).
+
+2. Download the engine once, in voicebox's own interface (Models) or with its
+   API; voicebox refuses to speak with an engine that is not downloaded yet,
+   and the script passes that message on.
+
+3. Install the script and pick a Japanese voice:
+
+   ```bash
+   install -m 755 contrib/tts/voicebox.sh ~/bin/minaosou-voicebox
+   minaosou-voicebox --voices     # what this server offers
+   printf '学校へ行く。' | minaosou-voicebox | mpv -   # try it
+   ```
+
+   The defaults are engine `kokoro` and voice `kokoro:jf_alpha`. If
+   `--voices` lists them differently, set the voice in `tts_command`:
+
+   ```
+   tts_command=VOICEBOX_VOICE=kokoro:jf_nezumi ~/bin/minaosou-voicebox
+   ```
+
+4. Set it in minaosou: `tts_command=~/bin/minaosou-voicebox` in the config,
+   or under Settings ("Read sentences aloud with").
+
+## Writing your own
+
+A `tts_command` reads UTF-8 text on standard input, writes audio in any
+format `audio_player` can play to standard output, and exits 0. On failure it
+exits non-zero and says why on standard error; minaosou shows the first line.
+Changing the command (or its voice) starts a fresh set of recordings.
+
+If the engine you use asks for a credit (VOICEVOX's voices do, for example),
+that is between you and its terms; minaosou only plays what the command
+produces.

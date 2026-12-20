@@ -41,6 +41,9 @@ module Tui.State
   , teachNextItem
   , teachPrevItem
   , finishTeaching
+  , ReadAloud(..)
+  , readAloud
+  , sentenceToRead
   , onScreenSubject
 
     -- The quiz
@@ -432,6 +435,8 @@ data SubmitPhase
 data StudyConfig = StudyConfig
   { scRequeueAfter  :: Int
   , scAudioPlayer   :: Maybe String
+  , scTtsCommand    :: Maybe String
+    -- ^ Reads example sentences aloud ("Speech"); 'Nothing' = not wanted.
   , scAudioAutoplay :: Bool
   , scKind          :: SessionKind
   } deriving (Show, Eq)
@@ -542,6 +547,7 @@ data AppEvent
   = SubmitDone  (Either SomeException SubmitResult)
   | SynonymDone (Either SomeException Api.StudyMaterial)
   | Tick UTCTime                 -- ^ one-second clock tick for the session timer
+  | SpeechDone (Either SomeException ())  -- ^ a sentence was read aloud, or could not be
   | SubmitStepped SubmitStep     -- ^ progress of the submission in flight
 
 data AppState = AppState
@@ -560,6 +566,7 @@ data AppState = AppState
     -- ^ Set when the person leaves; whoever runs the session takes it from
     -- there. A session never ends the program itself.
   , stAudioPlayer   :: Maybe String                    -- command to play audio (e.g. "mpv --really-quiet")
+  , stTtsCommand    :: Maybe String                    -- command to read sentences aloud, if any
   , stAudioAutoplay :: Bool                            -- auto-play reading audio on first appearance (config)
   , stAutoplayed    :: S.Set Api.SubjectId             -- subjects already auto-played this session
   , stOverlay       :: Overlay                         -- active info overlay
@@ -607,6 +614,7 @@ initSession cfg sd start queue = AppState
   , stNotice        = Nothing
   , stLeave         = Nothing
   , stAudioPlayer   = scAudioPlayer cfg
+  , stTtsCommand    = scTtsCommand cfg
   , stAudioAutoplay = scAudioAutoplay cfg
   , stAutoplayed    = S.empty
   , stOverlay       = NoOverlay
@@ -622,6 +630,27 @@ initSession cfg sd start queue = AppState
   , stSync          = SW.emptySnapshot
   , stSyncLines     = M.empty
   }
+
+-- | What reading aloud can do on the card on screen.
+data ReadAloud
+  = NoReadAloud          -- ^ no @tts_command@, or nothing on this card to read
+  | NeedsPlayer          -- ^ a command, but no @audio_player@ to hear it with
+  | CanRead [Text]       -- ^ these sentences, by number from 1
+  deriving (Show, Eq)
+
+readAloud :: AppState -> ReadAloud
+readAloud st = case (stTtsCommand st, stTeach st) of
+  (Just _, Just t)
+    | teachSection t == Examples
+    , sentences@(_ : _) <- map fst (Api.subjContextSentences (teachSubject t)) ->
+        if isJust (stAudioPlayer st) then CanRead (take 9 sentences) else NeedsPlayer
+  _ -> NoReadAloud
+
+-- | The sentence a number key asks for, if there is one to read.
+sentenceToRead :: Int -> AppState -> Maybe Text
+sentenceToRead n st = case readAloud st of
+  CanRead sentences | n >= 1, n <= length sentences -> Just (sentences !! (n - 1))
+  _ -> Nothing
 
 -- | Done with the cards: on to the quiz.
 finishTeaching :: AppState -> AppState

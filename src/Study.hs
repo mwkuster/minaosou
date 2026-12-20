@@ -72,6 +72,7 @@ data Settings = Settings
   , sDelivery      :: Tui.Delivery
   , sLessonBatch   :: Maybe Int
     -- ^ Lessons per batch. 'Nothing' takes the batch size set on WaniKani.
+  , sTtsCommand    :: Maybe String
   } deriving (Show, Eq)
 
 -- | Settings for @minaosou study@: the command line over the config file
@@ -105,6 +106,7 @@ practiceSettings cfg = Settings
   , sAudioAutoplay = fromMaybe False (Config.cfgAudioAutoplay cfg)
   , sDelivery      = Tui.AtEnd
   , sLessonBatch   = Config.cfgLessonBatchSize cfg
+  , sTtsCommand    = Config.cfgTtsCommand cfg
   }
 
 -- | A configured batch size of 0 means "all available".
@@ -255,6 +257,7 @@ studyConfig :: Env -> Tui.SessionKind -> Tui.StudyConfig
 studyConfig env kind = Tui.StudyConfig
   { Tui.scRequeueAfter  = sRequeueAfter settings
   , Tui.scAudioPlayer   = sAudioPlayer settings
+  , Tui.scTtsCommand    = sTtsCommand settings
   , Tui.scAudioAutoplay = sAudioAutoplay settings
   , Tui.scKind          = kind
   }
