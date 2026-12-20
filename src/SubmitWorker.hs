@@ -127,8 +127,9 @@ data Link
   deriving (Show, Eq)
 
 -- | What WaniKani answered when it took an entry.
-newtype Receipt
+data Receipt
   = Reviewed Api.ReviewResult
+  | Started
   deriving (Show, Eq)
 
 -- | What became of one entry.

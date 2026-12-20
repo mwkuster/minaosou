@@ -1108,6 +1108,15 @@ reviewSubmissionSpec = describe "review submission" $ do
         "[{\"assignment_id\":42,\"wrong_meaning\":1,\"wrong_reading\":2,\"created_at\":\"2026-08-24T17:53:03Z\"}]"
         `shouldBe` Just ([entry], [])
 
+    it "reads back a lesson start" $ do
+      let start = Outbox.startEntry answeredAt (Api.AssignmentId 7)
+      reread [] [entry, start] `shouldBe` Just ([entry, start], [])
+      Outbox.entryKind start `shouldBe` Outbox.StartKind
+
+    it "keeps a review and a start of the same assignment apart" $
+      Outbox.entryKey entry /= Outbox.entryKey (Outbox.startEntry answeredAt (Api.AssignmentId 42))
+        `shouldBe` True
+
     it "treats an empty file as an empty outbox" $ do
       Outbox.decodeOutbox "" `shouldBe` Just ([], [])
       Outbox.decodeOutbox "[]\n" `shouldBe` Just ([], [])

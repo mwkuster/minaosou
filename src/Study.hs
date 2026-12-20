@@ -231,10 +231,16 @@ workerDeps token loaded = SubmitWorker.Deps
       Outbox.Review wrongMeaning wrongReading ->
         SubmitWorker.Reviewed <$>
           Api.createReview token (Outbox.eAssignment e) wrongMeaning wrongReading stamp
+      Outbox.Start ->
+        SubmitWorker.Started <$ Api.startAssignment token (Outbox.eAssignment e) stamp
+  -- "Is it still waiting for this?" -- for a review, still due; for a start,
+  -- still in the lesson queue. A 422 on an entry no longer waiting means an
+  -- earlier attempt got through.
   , SubmitWorker.dStillOpen = \kind ids -> case kind of
       Outbox.ReviewKind -> do
         now <- getCurrentTime
         Api.getStillAvailableAssignmentIds token now ids
+      Outbox.StartKind -> Api.getStillInLessonQueue token ids
   -- Entries this version cannot read ride along on every write.
   , SubmitWorker.dPersist  = Outbox.saveOutbox (Outbox.ldForeign loaded)
   , SubmitWorker.dNow      = getCurrentTime
@@ -593,6 +599,7 @@ fmtSub asgToInfo s outcome =
     suffix = case outcome of
       Just (SubmitWorker.Delivered (SubmitWorker.Reviewed rr)) ->
         " → " <> Api.srsStageLabel (Api.rrEndingSrsStage rr)
+      Just (SubmitWorker.Delivered SubmitWorker.Started) -> " → started"
       Just SubmitWorker.AlreadyRecorded -> " (already recorded on WaniKani)"
       Just (SubmitWorker.Refused e)     -> " (refused: " <> e <> ")"
       Just (SubmitWorker.Dropped e)     -> " (refused again and dropped, will be asked again: " <> e <> ")"

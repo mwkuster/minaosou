@@ -1,3 +1,4 @@
+{-# LANGUAGE MultiWayIf #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
@@ -9,11 +10,11 @@
 -- the sending -- a network outage, the process being killed, the machine
 -- losing power -- leaves it on disk for the next run to send.
 --
--- The file is still called @pending_reviews.json@, and a review is still the
--- only kind of entry there is. But an entry says what kind it is, and the
--- file is read one entry at a time, so that the day a second kind arrives
--- (starting a lesson) an older minaosou reading a newer file leaves alone
--- what it does not understand instead of discarding it.
+-- The file is still called @pending_reviews.json@. It holds two kinds of
+-- entry: reviews, and lessons to be started. An entry says what kind it is,
+-- and the file is read one entry at a time, so an older minaosou reading a
+-- newer file leaves alone what it does not understand -- 1.4.0 carries a
+-- lesson start through untouched -- instead of discarding it.
 module Outbox
   ( -- * Entries
     Entry(..)
@@ -23,6 +24,7 @@ module Outbox
   , entryKind
   , entryKey
   , reviewEntry
+  , startEntry
 
     -- * The file
   , outboxPath
@@ -63,11 +65,15 @@ import System.Directory (doesFileExist, renameFile)
 data What
   = Review { wWrongMeaning :: Int, wWrongReading :: Int }
     -- ^ An item was reviewed, with this many wrong answers on the way.
+  | Start
+    -- ^ An item's lesson was done: move it from the lesson queue into
+    -- reviews. Mistakes in a lesson quiz cost nothing, so there are no
+    -- counts to carry.
   deriving (Show, Eq)
 
 -- | The kinds of entry, as a value: the part of 'What' that says which
 -- request it is, without the payload.
-data Kind = ReviewKind
+data Kind = ReviewKind | StartKind
   deriving (Show, Eq, Ord)
 
 data Entry = Entry
@@ -88,6 +94,7 @@ type Key = (Kind, Api.AssignmentId)
 entryKind :: Entry -> Kind
 entryKind e = case eWhat e of
   Review{} -> ReviewKind
+  Start    -> StartKind
 
 entryKey :: Entry -> Key
 entryKey e = (entryKind e, eAssignment e)
@@ -95,6 +102,9 @@ entryKey e = (entryKind e, eAssignment e)
 reviewEntry :: UTCTime -> Api.AssignmentId -> Int -> Int -> Entry
 reviewEntry at aid wrongMeaning wrongReading =
   Entry aid at (Review wrongMeaning wrongReading) 0
+
+startEntry :: UTCTime -> Api.AssignmentId -> Entry
+startEntry at aid = Entry aid at Start 0
 
 -- The field names are the ones 1.3.0 wrote (@created_at@ for what is now
 -- 'eAt'), so its files load here and, as long as they hold only reviews,
@@ -108,18 +118,21 @@ instance ToJSON Entry where
     , "refusals"      .= eRefusals e
     ] ++ case eWhat e of
       Review wm wr -> [ "wrong_meaning" .= wm, "wrong_reading" .= wr ]
+      Start        -> []
 
 instance FromJSON Entry where
   parseJSON = withObject "Entry" $ \o -> do
     kind <- o .:? "kind" .!= kindName ReviewKind
-    what <- if kind == kindName ReviewKind
-              then Review <$> o .: "wrong_meaning" <*> o .: "wrong_reading"
-              else fail ("unknown kind of outbox entry: " <> show kind)
+    what <- if | kind == kindName ReviewKind ->
+                   Review <$> o .: "wrong_meaning" <*> o .: "wrong_reading"
+               | kind == kindName StartKind -> pure Start
+               | otherwise -> fail ("unknown kind of outbox entry: " <> show kind)
     Entry <$> o .: "assignment_id" <*> o .: "created_at" <*> pure what
           <*> o .:? "refusals" .!= 0
 
 kindName :: Kind -> Text
 kindName ReviewKind = "review"
+kindName StartKind  = "start"
 
 --------------------------------------------------------------------------------
 -- The file

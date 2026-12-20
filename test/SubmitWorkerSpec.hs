@@ -24,7 +24,7 @@ import qualified Network.HTTP.Client.Internal as HCI
 import Network.HTTP.Types (Status(..), http11)
 
 import qualified Api
-import Outbox (Entry(..), Key, Kind(..), reviewEntry)
+import Outbox (Entry(..), Key, Kind(..), reviewEntry, startEntry)
 import SubmitWorker
 
 --------------------------------------------------------------------------------
@@ -414,6 +414,40 @@ spec = describe "SubmitWorker" $ do
         eventually "link reported down" (isOffline . snLink <$> snapshot w)
         diskIds f >>= (`shouldBe` [aid 1])
         (snQueued <$> snapshot w) >>= (`shouldBe` 1)
+
+  describe "a lesson start" $ do
+    it "is sent and confirmed like a review" $ do
+      f <- newFake
+      let deps = (depsFor f) { dSend = \p ts -> dSend (depsFor f) p ts >> pure Started }
+      withWorker deps [] $ \w -> do
+        enqueue w [startEntry t0 (aid 5)]
+        out <- awaitSettled w [(StartKind, aid 5)] (pure ())
+        out `shouldBe` M.fromList [((StartKind, aid 5), Delivered Started)]
+        eventually "outbox emptied" (null <$> diskIds f)
+
+    -- A 422 is resolved by asking whether WaniKani is still waiting for
+    -- the entry -- for a start, whether the item is still in the lesson
+    -- queue, not whether it is due for review.
+    it "asks the lesson queue, not the review queue, after a 422" $ do
+      f <- newFake
+      asked <- newTVarIO []
+      atomically (writeTVar (fReply f) (always (Fail (httpErr 422 "Unprocessable Entity"))))
+      let deps = (depsFor f)
+            { dStillOpen = \kind ids -> atomically (modifyTVar' asked (++ [kind])) >> (ids `seq` pure Set.empty) }
+      withWorker deps [] $ \w -> do
+        enqueue w [startEntry t0 (aid 5)]
+        out <- awaitSettled w [(StartKind, aid 5)] (pure ())
+        out `shouldBe` M.fromList [((StartKind, aid 5), AlreadyRecorded)]
+        readTVarIO asked >>= (`shouldBe` [StartKind])
+
+    it "does not stand in for a review of the same assignment" $ do
+      f <- newFake
+      withWorker (depsFor f) [] $ \w -> do
+        enqueue w [startEntry t0 (aid 5)]
+        _ <- awaitSettled w [(StartKind, aid 5)] (pure ())
+        enqueue w [review 5]
+        _ <- awaitSettled w [key 5] (pure ())
+        (length <$> postsOf f (aid 5)) >>= (`shouldBe` 2)
 
   describe "rejected credentials" $ do
     it "stops sending until asked to try again" $ do
