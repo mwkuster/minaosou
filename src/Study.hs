@@ -79,7 +79,10 @@ reviewSettings cfg opts = (practiceSettings cfg)
   { sBatchSize    = batchLimit (Cli.studyBatchSize opts <|> Config.cfgBatchSize cfg)
   , sRequeueAfter = fromMaybe Config.defaultRequeueAfter
                       (Cli.studyRequeueAfter opts <|> Config.cfgRequeueAfter cfg)
-  , sDelivery     = if Cli.studySubmitAsYouGo opts || fromMaybe False (Config.cfgSubmitAsYouGo cfg)
+  -- On unless the config file turns it off: since 2.0 each review goes out
+  -- as its item is completed, which is what lets leaving a session part-way
+  -- keep what was done.
+  , sDelivery     = if Cli.studySubmitAsYouGo opts || fromMaybe True (Config.cfgSubmitAsYouGo cfg)
                       then Tui.AsCompleted
                       else Tui.AtEnd
   }

@@ -164,8 +164,8 @@ writeConfigInteractive dir path existing = do
                   (Just (if cfgAudioAutoplay existing == Just True then "y" else "n"))
   lessonBatch <- prompt "Lessons per batch (leave empty to use your WaniKani setting)"
                   (show <$> cfgLessonBatchSize existing)
-  asYouGo    <- prompt "Send each review to WaniKani as soon as its item is completed, instead of at the end of the batch? [y/N]"
-                  (Just (if cfgSubmitAsYouGo existing == Just True then "y" else "n"))
+  asYouGo    <- prompt "Send each review to WaniKani as soon as its item is completed, instead of at the end of the batch? [Y/n]"
+                  (Just (if cfgSubmitAsYouGo existing == Just False then "n" else "y"))
 
   let lineFor key val = key <> "=" <> val
       yes answer = map toLower answer `elem` ["y", "yes"]
@@ -176,7 +176,7 @@ writeConfigInteractive dir path existing = do
         , [lineFor "requeue_after" requeueAft | not (null requeueAft)]
         , [lineFor "audio_player"  audioPlay  | not (null audioPlay)]
         , [lineFor "audio_autoplay" "true"    | autoplayOn]
-        , [lineFor "submit_as_you_go" "true"  | yes asYouGo]
+        , [lineFor "submit_as_you_go" "false" | not (yes asYouGo)]
         , [lineFor "lesson_batch_size" lessonBatch | not (null lessonBatch)]
         ]
 
