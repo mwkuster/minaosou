@@ -4,6 +4,7 @@
 module Util
   ( strPadLeft
   , strPadRight
+  , padRightWidth
   , groupDigits
   , median
   , shortErr
@@ -39,6 +40,12 @@ strPadLeft n s = replicate (max 0 (n - length s)) ' ' <> s
 -- | Pad a String on the right with spaces to at least n characters (left-aligns text).
 strPadRight :: Int -> String -> String
 strPadRight n s = s <> replicate (max 0 (n - length s)) ' '
+
+-- | Like 'strPadRight', but to a /display/ width: a kanji or kana takes two
+-- terminal cells, so padding by character count leaves every column after
+-- it one cell further right per wide character.
+padRightWidth :: Int -> String -> String
+padRightWidth n s = s <> replicate (max 0 (n - displayWidth (T.pack s))) ' '
 
 -- | Thousands separators, so a five- or six-figure review count can be read
 -- at a glance rather than counted digit by digit.

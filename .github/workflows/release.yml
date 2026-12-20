@@ -9,8 +9,39 @@ on:
   workflow_dispatch:
 
 jobs:
+  # The test suite runs before anything is built for release, and the three
+  # builds wait for it: a release used to be cut from binaries whose tests
+  # nobody had run on that commit. Its own job rather than a step in one of
+  # the builds, so that a failing test stops all three platforms and not
+  # just the one it happened to be attached to.
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up GHC
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.8'
+          cabal-version: 'latest'
+
+      - name: Cache Cabal store
+        uses: actions/cache@v5
+        with:
+          path: ~/.cabal
+          key: test-cabal-${{ hashFiles('minaosou.cabal') }}
+          restore-keys: test-cabal-
+
+      - name: Update Cabal index
+        run: cabal update
+
+      - name: Run tests
+        run: cabal test --test-show-details=failures
+
   build-linux-static:
     name: Linux (static, x86-64)
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -62,6 +93,7 @@ jobs:
 
   build-macos-arm64:
     name: macOS (arm64)
+    needs: test
     # Pinned, not macos-latest: the macos-26 image of 2026-10-13 ships a
     # MacOSX27.0 SDK in its Command Line Tools whose .tbd stubs the linker
     # rejects ("tapi error: malformed file ... unknown architecture"), so
@@ -116,6 +148,7 @@ jobs:
 
   build-windows-x86_64:
     name: Windows (x86-64)
+    needs: test
     runs-on: windows-latest
     permissions:
       contents: write

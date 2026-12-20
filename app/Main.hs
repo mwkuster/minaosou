@@ -7,7 +7,7 @@ import qualified ForecastCache
 import qualified History
 import qualified Srs
 import qualified Study
-import Util (groupDigits, isRateLimit, median, shortErr, strPadLeft, strPadRight, trySync)
+import Util (groupDigits, isRateLimit, median, padRightWidth, shortErr, strPadLeft, strPadRight, trySync)
 
 import Control.Applicative ((<|>))
 import Control.Exception (SomeException)
@@ -183,8 +183,8 @@ forecastFetchError :: SomeException -> String
 forecastFetchError e
   | isRateLimit e =
       "WaniKani rate limit reached (60 requests per minute, per account).\n\
-      \Wait a minute and run this again -- whatever was fetched is cached, so\n\
-      \the next run asks only for what has changed since."
+      \Wait a minute and run this again. Once a run has completed its result\n\
+      \is cached, and later runs ask only for what has changed since."
   | otherwise = "Could not read your history from WaniKani: " <> shortErr e
 
 reportForecast
@@ -360,7 +360,7 @@ fmtLeechRow tz subjMap e =
                 Nothing -> "?"
       lastSeen = formatTime defaultTimeLocale "%F %H:%M"
                    (utcToLocalTime tz (History.leLastSeen e))
-  in strPadRight 26 label <> "  "
+  in padRightWidth 26 label <> "  "
   <> strPadLeft 3 lvl <> "  "
   <> strPadLeft 7 (show (History.leWrongMeaning e)) <> "  "
   <> strPadLeft 7 (show (History.leWrongReading e)) <> "  "

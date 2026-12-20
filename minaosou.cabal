@@ -114,7 +114,7 @@ test-suite minaosou-test
     type:             exitcode-stdio-1.0
     main-is:          Spec.hs
     hs-source-dirs:   test
-    other-modules:    SrsSpec, SubmitWorkerSpec, TuiSpec
+    other-modules:    SrsSpec, StudySpec, SubmitWorkerSpec, TuiSpec
     -- A partial pattern or a shadowed name is how a test is written, not a
     -- mistake in it: `let [sub] = ...` failing to match fails the test.
     ghc-options:

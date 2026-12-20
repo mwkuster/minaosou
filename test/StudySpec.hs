@@ -1,0 +1,143 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | The parts of the study flow that are decisions rather than I/O: which
+-- settings win, and how a batch's outcome is put into words. They lived in
+-- @main@ until now, where no test could reach them.
+module StudySpec (spec) where
+
+import Test.Hspec
+import qualified Data.Map.Strict as M
+
+import qualified Api
+import qualified Cli
+import qualified Config
+import qualified Study
+import qualified SubmitWorker as SW
+import qualified Tui
+
+subject :: Api.Subject
+subject = Api.Subject
+  { Api.subjId              = Api.SubjectId 1
+  , Api.subjType            = Api.Kanji
+  , Api.subjLevel           = 1
+  , Api.subjChars           = Just "日"
+  , Api.subjMeanings        = ["Sun", "Day"]
+  , Api.subjReadings        = ["にち"]
+  , Api.subjAudioUrls       = []
+  , Api.subjMeaningMnemonic = Nothing
+  , Api.subjReadingMnemonic = Nothing
+  , Api.subjComponentIds    = []
+  , Api.subjAmalgamationIds = []
+  , Api.subjVisuallySimilarIds = []
+  , Api.subjAuxWhitelist = []
+  , Api.subjAuxBlacklist = []
+  , Api.subjUserSynonyms = []
+  , Api.subjStudyMaterialId = Nothing
+  }
+
+spec :: Spec
+spec = describe "Study" $ do
+
+  describe "settings for a review session" $ do
+    let noOptions = Cli.StudyOpts Nothing Nothing False
+        settings cfg opts = Study.reviewSettings (Config.parseConfig cfg) opts
+
+    it "falls back to the defaults" $
+      settings "" noOptions `shouldBe` Study.Settings
+        { Study.sBatchSize     = Config.defaultBatchSize
+        , Study.sRequeueAfter  = Config.defaultRequeueAfter
+        , Study.sAudioPlayer   = Nothing
+        , Study.sAudioAutoplay = False
+        , Study.sDelivery      = Tui.AtEnd
+        }
+
+    it "takes what the config file says" $
+      settings "batch_size=5\nrequeue_after=3\naudio_player=mpv --really-quiet\naudio_autoplay=true\n" noOptions
+        `shouldBe` Study.Settings 5 3 (Just "mpv --really-quiet") True Tui.AtEnd
+
+    it "lets the command line override the config file" $ do
+      let s = settings "batch_size=5\nrequeue_after=3\n" (Cli.StudyOpts (Just 20) (Just 4) False)
+      (Study.sBatchSize s, Study.sRequeueAfter s) `shouldBe` (20, 4)
+
+    it "reads a batch size of 0 as no limit, wherever it was set" $ do
+      Study.sBatchSize (settings "batch_size=0\n" noOptions) `shouldBe` maxBound
+      Study.sBatchSize (settings "batch_size=5\n" (Cli.StudyOpts (Just 0) Nothing False)) `shouldBe` maxBound
+
+    it "sends reviews as they are completed when the config asks for it" $
+      Study.sDelivery (settings "submit_as_you_go=true\n" noOptions) `shouldBe` Tui.AsCompleted
+
+    it "sends reviews as they are completed when the flag asks for it" $
+      Study.sDelivery (settings "" (Cli.StudyOpts Nothing Nothing True)) `shouldBe` Tui.AsCompleted
+
+  describe "settings for leech practice" $ do
+    let settings = Study.practiceSettings . Config.parseConfig
+    it "uses the config's batch size and requeue distance" $ do
+      let s = settings "batch_size=4\nrequeue_after=2\n"
+      (Study.sBatchSize s, Study.sRequeueAfter s) `shouldBe` (4, 2)
+    -- Nothing from a practice round goes to WaniKani, in any mode.
+    it "never sends anything as it goes" $
+      Study.sDelivery (settings "submit_as_you_go=true\n") `shouldBe` Tui.AtEnd
+
+  describe "summing up a submitted batch" $ do
+    let guru      = SW.Delivered (SW.Reviewed (Api.ReviewResult Api.Guru 5))
+        delivered = replicate 3 (Just guru)
+        mixed     = [ Just guru, Just SW.AlreadyRecorded, Just (SW.Refused "HTTP 422")
+                    , Just (SW.Dropped "HTTP 422"), Nothing, Nothing ]
+
+    it "counts each outcome" $
+      Study.submitTally mixed `shouldBe` Study.SubmitTally
+        { Study.stDelivered = 1, Study.stAlready = 1, Study.stRefused = 1
+        , Study.stDropped = 1, Study.stPending = 2 }
+
+    it "says only how many went through when all did" $
+      Study.submitSummary (Study.submitTally delivered) `shouldBe` "Submitted 3"
+
+    it "says what became of the rest" $
+      Study.submitSummary (Study.submitTally mixed) `shouldBe`
+        "Submitted 1 (1 already recorded on WaniKani, 1 refused, kept for next run, \
+        \1 refused again and dropped, 2 not sent yet -- saved, retrying)"
+
+    it "does not count a review as pending once it has any outcome" $
+      Study.stPending (Study.submitTally [Just (SW.Refused "x"), Just (SW.Dropped "x")]) `shouldBe` 0
+
+  describe "a review's line on the Done screen" $ do
+    let asg       = Api.Assignment { Api.asId = Api.AssignmentId 101, Api.asSubjectId = Api.SubjectId 1, Api.asSrsStage = Api.Apprentice }
+        asgToInfo = M.fromList [(Api.AssignmentId 101, (subject, asg))]
+        clean     = Tui.Submission (Api.AssignmentId 101) 0 0
+        missed    = Tui.Submission (Api.AssignmentId 101) 1 2
+        line      = Study.fmtSub asgToInfo
+        guru      = SW.Delivered (SW.Reviewed (Api.ReviewResult Api.Guru 5))
+
+    it "names the item, says it was correct and where it went" $
+      line clean (Just guru) `shouldBe` "日 (Sun)  correct → Guru"
+    it "says how it was missed" $
+      line missed (Just guru) `shouldBe` "日 (Sun)  incorrect (m:1 r:2) → Guru"
+    it "says when a review has not gone out yet" $
+      line clean Nothing `shouldBe` "日 (Sun)  correct (not sent yet)"
+    it "says when WaniKani already had it" $
+      line clean (Just SW.AlreadyRecorded) `shouldBe` "日 (Sun)  correct (already recorded on WaniKani)"
+    it "says why a review was refused" $
+      line clean (Just (SW.Refused "HTTP 422")) `shouldBe` "日 (Sun)  correct (refused: HTTP 422)"
+    it "says when a review was given up on, and that the item comes back" $
+      line clean (Just (SW.Dropped "HTTP 422"))
+        `shouldBe` "日 (Sun)  correct (refused again and dropped, will be asked again: HTTP 422)"
+    it "falls back to the assignment number for an item it has no subject for" $
+      Study.fmtSub M.empty clean Nothing `shouldBe` "assignment #101  correct (not sent yet)"
+    it "has no destination to report for a practice round" $
+      Study.fmtLeechPractice asgToInfo missed `shouldBe` "日 (Sun)  incorrect (m:1 r:2)"
+
+  describe "subjLabel" $ do
+    it "shows the characters with the first meaning" $
+      Study.subjLabel subject `shouldBe` "日 (Sun)"
+    it "shows the meaning alone for a radical that is only an image" $
+      Study.subjLabel subject { Api.subjChars = Nothing } `shouldBe` "Sun"
+
+  describe "applyStudyMaterials" $ do
+    let material = Api.StudyMaterial (Api.StudyMaterialId 77) (Api.SubjectId 1) ["daytime"]
+        other    = subject { Api.subjId = Api.SubjectId 2 }
+        [a, b]   = Study.applyStudyMaterials (M.fromList [(Api.SubjectId 1, material)]) [subject, other]
+    it "gives a subject its user synonyms and where they are stored" $
+      (Api.subjUserSynonyms a, Api.subjStudyMaterialId a)
+        `shouldBe` (["daytime"], Just (Api.StudyMaterialId 77))
+    it "leaves a subject without study materials alone" $
+      b `shouldBe` other

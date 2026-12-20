@@ -25,6 +25,7 @@ import System.FilePath ((</>))
 import qualified Romaji
 import qualified TuiSpec
 import qualified SrsSpec
+import qualified StudySpec
 import qualified SubmitWorkerSpec
 import qualified Config
 import qualified History
@@ -38,6 +39,7 @@ main :: IO ()
 main = hspec $ do
   TuiSpec.spec
   SrsSpec.spec
+  StudySpec.spec
   SubmitWorkerSpec.spec
   configSpec
   apiSpec
@@ -53,6 +55,16 @@ main = hspec $ do
     it "groups a six-figure count" $ Util.groupDigits 162668 `shouldBe` "162,668"
     it "groups an exact multiple of a thousand" $ Util.groupDigits 1000000 `shouldBe` "1,000,000"
     it "keeps the sign outside the grouping" $ Util.groupDigits (-1234) `shouldBe` "-1,234"
+
+  -- `minaosou leeches` padded its first column by character count, so every
+  -- kanji in a label pushed the rest of its row one cell to the right.
+  describe "padRightWidth" $ do
+    it "pads plain text to the width" $
+      Util.padRightWidth 6 "abc" `shouldBe` "abc   "
+    it "counts a kanji as the two cells it takes" $
+      Util.padRightWidth 6 "日本" `shouldBe` "日本  "
+    it "leaves text alone that is already too wide" $
+      Util.padRightWidth 2 "日本" `shouldBe` "日本"
 
   describe "median" $ do
     it "has no answer for an empty list" $ Util.median [] `shouldBe` Nothing
