@@ -66,7 +66,12 @@ both are Apache-2.0-licensed.
    tts_command=VOICEBOX_MODEL=kokoro VOICEBOX_VOICE=kokoro:jf_nezumi ~/bin/minaosou-voicebox
    ```
 
-4. Set it in minaosou: `tts_command=~/bin/minaosou-voicebox` in the config,
+4. Check it outside minaosou with `contrib/tts/test-tts.sh`: it reads
+   `tts_command` and `audio_player` from your config, checks that voicebox is
+   up and on which device, then reads a few sentences aloud and times them
+   (`--no-play` to skip the sound, or pass your own sentence).
+
+5. Set it in minaosou: `tts_command=~/bin/minaosou-voicebox` in the config,
    or under Settings ("Read sentences aloud with").
 
 ## Writing your own
