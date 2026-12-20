@@ -9,6 +9,7 @@ module Util
   , shortErr
   , isRateLimit
   , httpStatus
+  , isTransientFailure
   , trySync
   , displayWidth
   , wrapTextWidth
@@ -132,6 +133,26 @@ httpStatus :: SomeException -> Maybe Int
 httpStatus e = case httpContent e of
   Just (HC.StatusCodeException resp _) -> Just (statusCode (HC.responseStatus resp))
   _                                    -> Nothing
+
+-- | Whether a failed request is worth sending again unchanged: the
+-- connection failed or timed out, or the server said it was overloaded or
+-- broken. A 4xx about the request itself is not -- it would fail the same
+-- way again.
+--
+-- Recognises the exception both bare and wrapped by @req@. Which of the two
+-- a piece of code gets to see depends on where it sits relative to @req@'s
+-- own handler, and matching only one of them is how the retry on connection
+-- failures was dead for as long as it existed.
+isTransientFailure :: SomeException -> Bool
+isTransientFailure e = case httpContent e of
+  Just (HC.StatusCodeException resp _) ->
+    statusCode (HC.responseStatus resp) `elem` [408, 429, 500, 502, 503, 504]
+  Just HC.ResponseTimeout        -> True
+  Just HC.ConnectionTimeout      -> True
+  Just (HC.ConnectionFailure _)  -> True
+  Just HC.ConnectionClosed       -> True
+  Just HC.NoResponseDataReceived -> True
+  _                              -> False
 
 httpContent :: SomeException -> Maybe HC.HttpExceptionContent
 httpContent e

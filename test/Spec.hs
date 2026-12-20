@@ -10,6 +10,7 @@ import Data.Aeson (Value(..), decode, encode)
 import qualified Data.ByteString as BS
 import Data.ByteString.Lazy (ByteString)
 import Data.Char (isDigit)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import Data.Time (UTCTime(..), addUTCTime, fromGregorian, getCurrentTime, secondsToDiffTime)
@@ -732,6 +733,67 @@ utilSpec = describe "Util" $ do
         (toException (HC.HttpExceptionRequest HC.defaultRequest
           (statusCodeException 422 "Unprocessable Entity" "")))
         `shouldBe` "HTTP 422 Unprocessable Entity"
+
+  -- Regression: the retry on a failed connection never ran. The judge handed
+  -- to req matched only the VanillaHttpException-wrapped form, and req shows
+  -- its judge the bare http-client exception.
+  describe "isTransientFailure" $ do
+    let bare    = toException . HC.HttpExceptionRequest HC.defaultRequest
+        wrapped = toException . Req.VanillaHttpException . HC.HttpExceptionRequest HC.defaultRequest
+        status code = statusCodeException code "" ""
+
+    it "recognises a failed connection, bare" $
+      Util.isTransientFailure (bare HC.ConnectionTimeout) `shouldBe` True
+    it "recognises a failed connection, wrapped by req" $
+      Util.isTransientFailure (wrapped HC.ConnectionTimeout) `shouldBe` True
+    it "covers the ways a connection goes away" $
+      map (Util.isTransientFailure . wrapped)
+        [HC.ResponseTimeout, HC.ConnectionClosed, HC.NoResponseDataReceived]
+        `shouldBe` [True, True, True]
+    it "recognises a rate limit and a server error" $
+      map (Util.isTransientFailure . wrapped . status) [429, 500, 502, 503, 504]
+        `shouldBe` replicate 5 True
+    it "does not retry a request WaniKani rejected" $
+      map (Util.isTransientFailure . wrapped . status) [401, 404, 422]
+        `shouldBe` replicate 3 False
+    it "does not retry something that is not an HTTP failure" $
+      Util.isTransientFailure (toException (ErrorCall "boom")) `shouldBe` False
+
+  describe "retrying API calls" $ do
+    it "waits half a second, doubling, and gives up after four retries" $
+      map Api.retryDelay [0 .. 5] `shouldBe` [Just 0.5, Just 1, Just 2, Just 4, Nothing, Nothing]
+
+    let run failures = do
+          calls <- newIORef (0 :: Int)
+          slots <- newIORef (0 :: Int)
+          waits <- newIORef []
+          let act = do
+                n <- atomicModifyIORef' calls (\c -> (c + 1, c))
+                if n < failures
+                  then throwIO (HC.HttpExceptionRequest HC.defaultRequest HC.ConnectionTimeout)
+                  else pure "ok"
+          r <- try (Api.retryingWith (modifyIORef' slots (+ 1)) (\d -> modifyIORef' waits (++ [d]))
+                      Api.retryDelay Util.isTransientFailure act)
+                 :: IO (Either SomeException String)
+          (,,,) (either (const "failed") id r) <$> readIORef calls <*> readIORef slots <*> readIORef waits
+
+    it "returns at once when the call succeeds" $
+      run 0 >>= (`shouldBe` ("ok", 1, 1, []))
+    it "tries again after a failed connection" $
+      run 2 >>= (`shouldBe` ("ok", 3, 3, [0.5, 1]))
+    -- The point of retrying here rather than inside req: a retry is a
+    -- request like any other and has to queue for the rate limit.
+    it "takes a rate-limit slot for every attempt" $ do
+      (_, calls, slots, _) <- run 3
+      slots `shouldBe` calls
+    it "gives up after the last retry and reports the failure" $
+      run 99 >>= (`shouldBe` ("failed", 5, 5, [0.5, 1, 2, 4]))
+    it "does not retry a failure that would only repeat" $ do
+      calls <- newIORef (0 :: Int)
+      r <- try (Api.retryingWith (pure ()) (const (pure ())) Api.retryDelay Util.isTransientFailure
+                  (modifyIORef' calls (+ 1) >> throwIO (ErrorCall "bad token") :: IO ()))
+      either (\(_ :: SomeException) -> "failed") (const "ok") r `shouldBe` ("failed" :: String)
+      readIORef calls >>= (`shouldBe` 1)
 
   describe "isRateLimit" $ do
     it "recognises a 429" $

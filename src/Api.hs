@@ -19,6 +19,9 @@ module Api
 
   , requestBudgetPerMinute
   , admitRequest
+  , RetryMode(..)
+  , retryDelay
+  , retryingWith
   , withThrottleListener
 
   , SrsStage(..)
@@ -64,13 +67,12 @@ import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
 
 import qualified Data.ByteString.Char8 as BS8
 import Network.HTTP.Req
-import qualified Network.HTTP.Client as HC
-import Network.HTTP.Types (status429, status500, status502, status503, status504)
+import Util (isTransientFailure, trySync)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, newMVar, modifyMVar)
-import Control.Exception (SomeException, bracket, fromException)
+import Control.Exception (SomeException, bracket, throwIO)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Control.Retry (RetryPolicyM, RetryStatus, capDelay, exponentialBackoff, limitRetries)
+import Control.Retry (limitRetries)
 import System.IO.Unsafe (unsafePerformIO)
 import Text.URI (mkURI)
 
@@ -114,36 +116,62 @@ apiOpts token =
   header "Authorization" ("Bearer " <> BS8.pack token)
   <> header "Wanikani-Revision" "20170710"
 
--- | 'defaultHttpConfig' does not retry anything on its own — both retry
--- judges default to @const (const False)@. Every WaniKani call in this
--- module uses this config instead: up to 4 retries, exponential backoff
--- starting at 0.5s and capped at 8s per attempt, retrying only on genuinely
--- transient failures (connection drops/timeouts, and 429/5xx responses) —
--- never on 4xx like an expired token, where retrying can't help.
-apiRetryPolicy :: RetryPolicyM IO
-apiRetryPolicy = capDelay 8000000 (exponentialBackoff 500000) <> limitRetries 4
+-- | How a call deals with a failure that may pass.
+data RetryMode
+  = Retrying
+    -- ^ Try again a few times ('retryDelay'). For calls whose caller has
+    -- nothing better to do with a blip than fail: the fetches a session
+    -- starts with, the review schedule, the forecast sweep.
+  | Once
+    -- ^ One attempt. For the review delivery, where 'SubmitWorker' is the
+    -- retry policy -- it keeps the review, backs off and probes -- and a
+    -- second layer underneath would only hold its requests longer.
+  deriving (Show, Eq)
 
-apiRetryJudge :: RetryStatus -> HC.Response b -> Bool
-apiRetryJudge _ resp =
-  HC.responseStatus resp `elem`
-    [status429, status500, status502, status503, status504]
+-- | The wait before retry number @n@ (from 0): half a second, doubling, at
+-- most 8s; 'Nothing' once the four retries are used up.
+retryDelay :: Int -> Maybe NominalDiffTime
+retryDelay n
+  | n < 0 || n >= 4 = Nothing
+  | otherwise       = Just (min 8 (0.5 * 2 ^ n))
 
-apiRetryJudgeException :: RetryStatus -> SomeException -> Bool
-apiRetryJudgeException _ e = case fromException e of
-  Just (VanillaHttpException (HC.HttpExceptionRequest _ content)) -> case content of
-    HC.ResponseTimeout        -> True
-    HC.ConnectionTimeout      -> True
-    HC.ConnectionFailure _    -> True
-    HC.ConnectionClosed       -> True
-    HC.NoResponseDataReceived -> True
-    _                         -> False
-  _ -> False
+-- | Run an action, trying again while it fails in a way that may pass.
+--
+-- @slot@ runs before /every/ attempt, which is the point of doing this here
+-- rather than with @req@'s built-in retry: that one retries inside the
+-- request, past the rate limiter, so a rate-limited burst answered each 429
+-- with up to four more uncounted requests. It also never retried a failed
+-- connection at all -- @req@ shows its exception judge the bare
+-- @HttpException@ of http-client and wraps it in 'VanillaHttpException' only afterwards,
+-- and the judge this module used to install matched the wrapped form, i.e.
+-- nothing. So @req@ is now told to retry nothing ('plainHttpConfig') and
+-- the policy lives here, where it is a plain function with tests.
+retryingWith
+  :: IO ()                       -- ^ wait for a request slot
+  -> (NominalDiffTime -> IO ())  -- ^ sleep
+  -> (Int -> Maybe NominalDiffTime)
+  -> (SomeException -> Bool)     -- ^ is this failure worth another try?
+  -> IO a
+  -> IO a
+retryingWith slot sleep delayFor transient act = go 0
+  where
+    go n = do
+      slot
+      r <- trySync act
+      case r of
+        Right a -> pure a
+        Left e
+          | transient e, Just d <- delayFor n -> sleep d >> go (n + 1)
+          | otherwise                         -> throwIO e
 
-retryingHttpConfig :: HttpConfig
-retryingHttpConfig = defaultHttpConfig
-  { httpConfigRetryPolicy         = apiRetryPolicy
-  , httpConfigRetryJudge          = apiRetryJudge
-  , httpConfigRetryJudgeException = apiRetryJudgeException
+-- | @req@ with its own retrying switched off; see 'retryingWith'. The
+-- defaults are not "no retries": out of the box it retries a handful of
+-- timeout statuses and exceptions on a policy of its own.
+plainHttpConfig :: HttpConfig
+plainHttpConfig = defaultHttpConfig
+  { httpConfigRetryPolicy         = limitRetries 0
+  , httpConfigRetryJudge          = \_ _ -> False
+  , httpConfigRetryJudgeException = \_ _ -> False
   }
 
 --------------------------------------------------------------------------------
@@ -151,11 +179,10 @@ retryingHttpConfig = defaultHttpConfig
 --------------------------------------------------------------------------------
 
 -- | WaniKani allows 60 requests per rolling minute. Stay below that, since
--- exceeding it earns a 429 -- and while 'apiRetryJudge' does retry those,
--- the retry budget (4 attempts, ~15s of backoff) cannot outlast a 60-second
--- rate-limit window, so a big enough burst fails outright. Capping
--- concurrency alone does not help: 30 submissions fired 50-at-a-time is
--- still 30 requests in one second.
+-- exceeding it earns a 429, and a retry cannot outlast a 60-second window:
+-- a big enough burst fails outright. Capping concurrency alone does not
+-- help: 30 submissions fired 50-at-a-time is still 30 requests in one
+-- second.
 requestBudgetPerMinute :: Int
 requestBudgetPerMinute = 50
 
@@ -221,12 +248,18 @@ awaitRequestSlot = do
       threadDelay (max 10000 (ceiling (realToFrac wait * 1e6 :: Double)))
       awaitRequestSlot
 
--- | Every WaniKani call goes through here: rate limited first, then run
--- with the retrying config.
+-- | Every WaniKani call goes through here: each attempt is rate limited
+-- first, and a transient failure is retried.
 runApi :: Req a -> IO a
-runApi action = do
-  awaitRequestSlot
-  runReq retryingHttpConfig action
+runApi = runApiWith Retrying
+
+runApiWith :: RetryMode -> Req a -> IO a
+runApiWith mode action = case mode of
+  Once     -> awaitRequestSlot >> attempt
+  Retrying -> retryingWith awaitRequestSlot sleepFor retryDelay isTransientFailure attempt
+  where
+    attempt    = runReq plainHttpConfig action
+    sleepFor d = threadDelay (ceiling (realToFrac d * 1e6 :: Double))
 
 --------------------------------------------------------------------------------
 -- User
@@ -493,7 +526,9 @@ getStillAvailableAssignmentIds :: String -> UTCTime -> [AssignmentId] -> IO (Set
 getStillAvailableAssignmentIds _ _ [] = pure Set.empty
 getStillAvailableAssignmentIds token now ids = do
   let nowParam = T.pack (iso8601Show now)
-      fetchAssignmentIdsChunk idsChunk = runApi $ do
+      -- Asked by the review delivery right after a POST was rejected; the
+      -- worker handles a failure here itself (the review stays queued).
+      fetchAssignmentIdsChunk idsChunk = runApiWith Once $ do
         let idsParam = T.intercalate "," (map (T.pack . show . unAssignmentId) idsChunk)
         resp <- req
           GET
@@ -963,7 +998,7 @@ reviewBody assignmentId wrongMeaning wrongReading createdAt =
 
 createReview :: String -> AssignmentId -> Int -> Int -> Maybe UTCTime -> IO ReviewResult
 createReview token assignmentId wrongMeaning wrongReading createdAt =
-  runApi $ do
+  runApiWith Once $ do
     let body = reviewBody assignmentId wrongMeaning wrongReading createdAt
 
     resp <- req
