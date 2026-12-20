@@ -6,7 +6,7 @@ import Test.Hspec
 import Control.Exception
   ( ErrorCall(..), SomeException, AsyncException(ThreadKilled)
   , bracket, throwIO, toException, try )
-import Data.Aeson (Value(..), decode, encode)
+import Data.Aeson (ToJSON, Value(..), decode, encode)
 import qualified Data.ByteString as BS
 import Data.ByteString.Lazy (ByteString)
 import Data.Char (isDigit)
@@ -32,7 +32,7 @@ import qualified ForecastCache
 import qualified JsonStore
 import qualified Util
 import qualified Api
-import qualified PendingReviews
+import qualified Outbox
 
 main :: IO ()
 main = hspec $ do
@@ -991,10 +991,10 @@ reviewSubmissionSpec = describe "review submission" $ do
       fmap (M.lookup "created_at") (review (Just answeredAt))
         `shouldBe` Just (Just (String "2026-08-24T17:53:03Z"))
 
-  describe "retryCreatedAt" $ do
-    let pending  = PendingReviews.PendingReview (Api.AssignmentId 42) 0 0 answeredAt
-        margin   = PendingReviews.clockSkewMargin
-        at delta = PendingReviews.retryCreatedAt (addUTCTime delta answeredAt) pending
+  describe "retryStamp" $ do
+    let pending  = Outbox.reviewEntry answeredAt (Api.AssignmentId 42) 0 0
+        margin   = Outbox.clockSkewMargin
+        at delta = Outbox.retryStamp (addUTCTime delta answeredAt) pending
 
     it "keeps the original answer time on a retry a run later" $
       at 3600 `shouldBe` Just answeredAt
@@ -1007,3 +1007,68 @@ reviewSubmissionSpec = describe "review submission" $ do
 
     it "keeps one just past the margin" $
       at (margin + 1) `shouldBe` Just answeredAt
+
+  describe "the outbox file" $ do
+    let entry   = Outbox.reviewEntry answeredAt (Api.AssignmentId 42) 1 2
+        bytes :: ToJSON a => a -> BS.ByteString
+        bytes v = BS.toStrict (encode v)
+        reread foreign' entries = Outbox.decodeOutbox (bytes (Outbox.encodeOutbox foreign' entries))
+
+    it "reads back what it wrote" $
+      reread [] [entry, entry { Outbox.eRefusals = 1 }]
+        `shouldBe` Just ([entry, entry { Outbox.eRefusals = 1 }], [])
+
+    it "says what kind each entry is" $
+      fmap (M.lookup "kind")
+        (decode (encode entry) :: Maybe (M.Map T.Text Value))
+        `shouldBe` Just (Just (String "review"))
+
+    -- The file a 1.3.0 session left behind: no kind, no refusal count.
+    it "reads a file written by 1.3.0" $
+      Outbox.decodeOutbox
+        "[{\"assignment_id\":42,\"wrong_meaning\":1,\"wrong_reading\":2,\"created_at\":\"2026-08-24T17:53:03Z\"}]"
+        `shouldBe` Just ([entry], [])
+
+    it "treats an empty file as an empty outbox" $ do
+      Outbox.decodeOutbox "" `shouldBe` Just ([], [])
+      Outbox.decodeOutbox "[]\n" `shouldBe` Just ([], [])
+
+    -- One entry this version cannot read used to cost every entry in the
+    -- file: the whole list failed to decode, loaded as empty, and the next
+    -- write replaced the file.
+    describe "an entry it does not understand" $ do
+      let future = "{\"kind\":\"lesson_start\",\"assignment_id\":7,\"created_at\":\"2026-08-24T17:53:03Z\"}"
+          file   = "[" <> future <> "," <> bytes entry <> "]"
+          Just (known, foreign') = Outbox.decodeOutbox file
+
+      it "does not cost the entries it does understand" $
+        known `shouldBe` [entry]
+      it "is kept rather than read as something it is not" $
+        length foreign' `shouldBe` 1
+      it "survives the file being rewritten" $
+        Outbox.encodeOutbox foreign' [] `shouldBe` foreign'
+      it "is still there after the reviews around it were sent and new ones added" $
+        fmap snd (reread foreign' [entry { Outbox.eAssignment = Api.AssignmentId 43 }])
+          `shouldBe` Just foreign'
+
+    it "starts empty when there is no file" $ withTempDir $ \dir ->
+      Outbox.loadOutboxFrom (dir </> "pending_reviews.json")
+        >>= (`shouldBe` Outbox.Loaded [] [] Nothing)
+
+    -- Loading it as empty would have the first review of the session
+    -- written over whatever it was.
+    it "moves a file it cannot read out of the way instead of writing over it" $
+      withTempDir $ \dir -> do
+        let path = dir </> "pending_reviews.json"
+        writeFile path "{not json"
+        loaded <- Outbox.loadOutboxFrom path
+        Outbox.ldEntries loaded `shouldBe` []
+        doesFileExist path >>= (`shouldBe` False)
+        case Outbox.ldSetAside loaded of
+          Nothing    -> expectationFailure "the file was not moved aside"
+          Just aside -> readFile aside >>= (`shouldBe` "{not json")
+
+    it "refuses to call a file that is not an outbox an empty one" $ do
+      Outbox.decodeOutbox "{not json" `shouldBe` Nothing
+      Outbox.decodeOutbox "{\"assignment_id\":42}" `shouldBe` Nothing
+

@@ -308,6 +308,9 @@ spec = do
     it "mentions reviews WaniKani refused" $
       Tui.syncStatusText t0 snap { SW.snSent = 9, SW.snRefused = 1 }
         `shouldBe` Just "↑ 9 sent · 1 refused by WaniKani (kept for next run)"
+    it "says when a review was given up on" $
+      Tui.syncStatusText t0 snap { SW.snSent = 9, SW.snDropped = 1 }
+        `shouldBe` Just "↑ 9 sent · 1 refused again and dropped (will be asked again)"
     it "warns when unsent reviews could not be saved" $
       Tui.syncStatusText t0 snap { SW.snQueued = 1, SW.snDiskError = Just "No space left on device" }
         `shouldBe` Just "↑ 1 sending · ⚠ unsent reviews could not be saved: No space left on device"
@@ -323,6 +326,8 @@ spec = do
       Tui.syncNeedsAttention snap { SW.snLink = SW.Offline t0 "x" } `shouldBe` False
     it "flags a refused review" $
       Tui.syncNeedsAttention snap { SW.snRefused = 1 } `shouldBe` True
+    it "flags a dropped review" $
+      Tui.syncNeedsAttention snap { SW.snDropped = 1 } `shouldBe` True
     it "flags an outbox that cannot be written" $
       Tui.syncNeedsAttention snap { SW.snDiskError = Just "x" } `shouldBe` True
 

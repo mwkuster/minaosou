@@ -24,7 +24,7 @@ import qualified Network.HTTP.Client.Internal as HCI
 import Network.HTTP.Types (Status(..), http11)
 
 import qualified Api
-import PendingReviews (PendingReview(..))
+import Outbox (Entry(..), Key, Kind(..), reviewEntry)
 import SubmitWorker
 
 --------------------------------------------------------------------------------
@@ -39,7 +39,7 @@ data Fake = Fake
   , fPosts     :: TVar [(Api.AssignmentId, Maybe UTCTime)]  -- ^ oldest first
   , fOnDiskAtPost :: TVar [Bool]
     -- ^ for each POST, whether its review was in the outbox file by then
-  , fDisk      :: TVar [PendingReview]
+  , fDisk      :: TVar [Entry]
   , fDiskFails :: TVar Bool
   , fDue       :: TVar (Maybe (Set Api.AssignmentId))
     -- ^ what the availability check answers; 'Nothing' makes it fail
@@ -61,16 +61,16 @@ newFake =
 
 depsFor :: Fake -> Deps
 depsFor f = Deps
-  { dPost = \p ts -> do
+  { dSend = \p ts -> do
       reply <- atomically $ do
         disk <- readTVar (fDisk f)
-        modifyTVar' (fOnDiskAtPost f) (++ [prAssignmentId p `elem` map prAssignmentId disk])
-        modifyTVar' (fPosts f) (++ [(prAssignmentId p, ts)])
-        (\reply -> reply (prAssignmentId p) ts) <$> readTVar (fReply f)
+        modifyTVar' (fOnDiskAtPost f) (++ [eAssignment p `elem` map eAssignment disk])
+        modifyTVar' (fPosts f) (++ [(eAssignment p, ts)])
+        (\reply -> reply (eAssignment p) ts) <$> readTVar (fReply f)
       case reply of
-        Accept -> pure guru
+        Accept -> pure (Reviewed guru)
         Fail e -> throwIO e
-  , dStillAvailable = \ids -> do
+  , dStillOpen = \_kind ids -> do
       due <- readTVarIO (fDue f)
       case due of
         Nothing -> throwIO offlineErr
@@ -98,9 +98,12 @@ guru = Api.ReviewResult Api.Guru 5
 aid :: Int -> Api.AssignmentId
 aid = Api.AssignmentId
 
+key :: Int -> Key
+key n = (ReviewKind, aid n)
+
 -- | A review answered at the fake clock's start.
-review :: Int -> PendingReview
-review n = PendingReview (aid n) 0 1 t0
+review :: Int -> Entry
+review n = reviewEntry t0 (aid n) 0 1
 
 httpErr :: Int -> BS.ByteString -> SomeException
 httpErr code msg =
@@ -132,7 +135,7 @@ postsOf :: Fake -> Api.AssignmentId -> IO [Maybe UTCTime]
 postsOf f a = map snd . filter ((== a) . fst) <$> readTVarIO (fPosts f)
 
 diskIds :: Fake -> IO [Api.AssignmentId]
-diskIds f = map prAssignmentId <$> readTVarIO (fDisk f)
+diskIds f = map eAssignment <$> readTVarIO (fDisk f)
 
 --------------------------------------------------------------------------------
 -- Spec
@@ -145,7 +148,7 @@ spec = describe "SubmitWorker" $ do
     let verdictOf = classify . Left
         isTransient v = case v of { VTransient _ -> True; _ -> False }
     it "passes a recorded review through" $
-      classify (Right guru) `shouldBe` VDelivered guru
+      classify (Right (Reviewed guru)) `shouldBe` VDelivered (Reviewed guru)
     it "treats a failed connection as passing" $
       verdictOf offlineErr `shouldSatisfy` isTransient
     it "treats a rate limit as passing" $
@@ -164,25 +167,35 @@ spec = describe "SubmitWorker" $ do
     let due    = Just (Set.fromList [aid 1])
         notDue = Just Set.empty
         r      = VRejected "HTTP 422"
+        again  = (review 1) { eRefusals = 1 }
     it "counts a 422 as recorded once the assignment is no longer due" $
-      decide notDue True (aid 1) r `shouldBe` Settle AlreadyRecorded
+      decide notDue True (review 1) r `shouldBe` Settle AlreadyRecorded
     it "blames the timestamp when the assignment is still due" $
-      decide due True (aid 1) r `shouldBe` RetryUnstamped
+      decide due True (review 1) r `shouldBe` RetryUnstamped
     it "sets the review aside when there was no timestamp to blame" $
-      decide due False (aid 1) r `shouldBe` SetAside "HTTP 422"
+      decide due False (review 1) r `shouldBe` SetAside "HTTP 422"
     it "keeps the review queued when it cannot ask" $
-      decide Nothing True (aid 1) r `shouldBe` Hold "HTTP 422"
+      decide Nothing True (review 1) r `shouldBe` Hold "HTTP 422"
     it "never settles a review on a failure alone" $
-      decide notDue True (aid 1) (VTransient "ConnectionTimeout")
+      decide notDue True (review 1) (VTransient "ConnectionTimeout")
         `shouldBe` Hold "ConnectionTimeout"
+    -- Kept for ever, a review WaniKani will never take keeps its item out
+    -- of every batch, so the item could never be reviewed again.
+    it "gives up on a review at its second refusal" $ do
+      decide due False again r `shouldBe` Drop "HTTP 422"
+      decide Nothing False again (VRefused "HTTP 404 Not Found") `shouldBe` Drop "HTTP 404 Not Found"
+    it "still gives a refused review its retry without the timestamp first" $
+      decide due True again r `shouldBe` RetryUnstamped
+    it "does not count a link failure as a refusal" $
+      decide due False again (VTransient "ConnectionTimeout") `shouldBe` Hold "ConnectionTimeout"
 
   describe "delivery" $ do
     it "delivers a review and clears it from the outbox" $ do
       f <- newFake
       withWorker (depsFor f) [] $ \w -> do
         enqueue w [review 1]
-        out <- awaitSettled w [aid 1] (pure ())
-        out `shouldBe` M.fromList [(aid 1, Delivered guru)]
+        out <- awaitSettled w [key 1] (pure ())
+        out `shouldBe` M.fromList [(key 1, Delivered (Reviewed guru))]
         eventually "outbox emptied" (null <$> diskIds f)
         s <- snapshot w
         (snQueued s, snSent s, snLink s) `shouldBe` (0, 1, Online)
@@ -191,7 +204,7 @@ spec = describe "SubmitWorker" $ do
       f <- newFake
       withWorker (depsFor f) [] $ \w -> do
         enqueue w (map review [1 .. 10])
-        _ <- awaitSettled w (map aid [1 .. 10]) (pure ())
+        _ <- awaitSettled w (map key [1 .. 10]) (pure ())
         onDisk <- readTVarIO (fOnDiskAtPost f)
         length onDisk `shouldBe` 10
         onDisk `shouldSatisfy` and
@@ -200,7 +213,7 @@ spec = describe "SubmitWorker" $ do
       f <- newFake
       withWorker (depsFor f) [] $ \w -> do
         enqueue w [review 1]
-        _ <- awaitSettled w [aid 1] (pure ())
+        _ <- awaitSettled w [key 1] (pure ())
         postsOf f (aid 1) >>= (`shouldBe` [Nothing])
 
     it "reports each outcome as it arrives" $ do
@@ -208,7 +221,7 @@ spec = describe "SubmitWorker" $ do
       seen <- newTVarIO (0 :: Int)
       withWorker (depsFor f) [] $ \w -> do
         enqueue w (map review [1 .. 6])
-        _ <- awaitSettled w (map aid [1 .. 6]) (atomically (modifyTVar' seen (+ 1)))
+        _ <- awaitSettled w (map key [1 .. 6]) (atomically (modifyTVar' seen (+ 1)))
         readTVarIO seen >>= (`shouldBe` 6)
 
     it "sends what an earlier run left in the outbox" $ do
@@ -238,11 +251,11 @@ spec = describe "SubmitWorker" $ do
       atomically (writeTVar (fReply f) (always (Fail offlineErr)))
       seen <- newTVarIO (0 :: Int, 0 :: Int)   -- in flight now, most at once
       let deps = (depsFor f)
-            { dPost = \p ts -> do
+            { dSend = \p ts -> do
                 atomically (modifyTVar' seen (\(n, m) -> (n + 1, max m (n + 1))))
                 threadDelay 3000
                 atomically (modifyTVar' seen (\(n, m) -> (n - 1, m)))
-                dPost (depsFor f) p ts
+                dSend (depsFor f) p ts
             }
       withWorker deps [] $ \w -> do
         enqueue w [review 1]
@@ -272,10 +285,10 @@ spec = describe "SubmitWorker" $ do
       withWorker (depsFor f) [] $ \w -> do
         -- One wave of one, so review 1 is through before the link fails.
         enqueue w [review 1]
-        _ <- awaitSettled w [aid 1] (pure ())
+        _ <- awaitSettled w [key 1] (pure ())
         enqueue w [review 2, review 3]
-        out <- awaitSettled w (map aid [1, 2, 3]) (pure ())
-        M.keys out `shouldBe` [aid 1]
+        out <- awaitSettled w (map key [1, 2, 3]) (pure ())
+        M.keys out `shouldBe` [key 1]
 
     it "passes on the answer time when the retry comes much later" $ do
       f <- newFake
@@ -310,8 +323,8 @@ spec = describe "SubmitWorker" $ do
       atomically (writeTVar (fReply f) (always (Fail (httpErr 422 "Unprocessable Entity"))))
       withWorker (depsFor f) [] $ \w -> do
         enqueue w [review 1]
-        out <- awaitSettled w [aid 1] (pure ())
-        out `shouldBe` M.fromList [(aid 1, AlreadyRecorded)]
+        out <- awaitSettled w [key 1] (pure ())
+        out `shouldBe` M.fromList [(key 1, AlreadyRecorded)]
         eventually "outbox emptied" (null <$> diskIds f)
 
     it "is sent again without its timestamp when it is still due" $ do
@@ -326,8 +339,8 @@ spec = describe "SubmitWorker" $ do
           Nothing -> Accept
       withWorker (depsFor f) [] $ \w -> do
         enqueue w [review 1]
-        out <- awaitSettled w [aid 1] (pure ())
-        out `shouldBe` M.fromList [(aid 1, Delivered guru)]
+        out <- awaitSettled w [key 1] (pure ())
+        out `shouldBe` M.fromList [(key 1, Delivered (Reviewed guru))]
         postsOf f (aid 1) >>= (`shouldBe` [Just t0, Nothing])
 
     it "is set aside, not lost, when there is nothing left to change" $ do
@@ -337,16 +350,48 @@ spec = describe "SubmitWorker" $ do
         writeTVar (fReply f) (always (Fail (httpErr 422 "Unprocessable Entity")))
       withWorker (depsFor f) [] $ \w -> do
         enqueue w [review 1]
-        out <- awaitSettled w [aid 1] (pure ())
-        out `shouldBe` M.fromList [(aid 1, Refused "HTTP 422 Unprocessable Entity")]
+        out <- awaitSettled w [key 1] (pure ())
+        out `shouldBe` M.fromList [(key 1, Refused "HTTP 422 Unprocessable Entity")]
         s <- snapshot w
         (snQueued s, snRefused s) `shouldBe` (0, 1)
         diskIds f >>= (`shouldBe` [aid 1])
+        -- The refusal is counted in the file: the attempt that decides
+        -- whether to give up is usually a run away.
+        (map eRefusals <$> readTVarIO (fDisk f)) >>= (`shouldBe` [1])
         -- And it is left alone: no hammering WaniKani with a request it
         -- has already said no to.
         n <- length <$> postsOf f (aid 1)
         settle
         (length <$> postsOf f (aid 1)) >>= (`shouldBe` n)
+
+    it "is dropped, and says so, when it is refused a second time" $ do
+      f <- newFake
+      atomically $ do
+        writeTVar (fDue f) (Just (Set.fromList [aid 1]))
+        writeTVar (fReply f) (always (Fail (httpErr 422 "Unprocessable Entity")))
+      withWorker (depsFor f) [] $ \w -> do
+        enqueue w [review 1]
+        _ <- awaitSettled w [key 1] (pure ())
+        retryNow w
+        eventually "dropped" ((== 1) . snDropped <$> snapshot w)
+        (M.lookup (key 1) <$> outcomes w)
+          >>= (`shouldBe` Just ((review 1) { eRefusals = 1 }, Dropped "HTTP 422 Unprocessable Entity"))
+        -- Out of the file and out of the way: the item can be asked again.
+        diskIds f >>= (`shouldBe` [])
+        outboxIds w ReviewKind >>= (`shouldBe` Set.empty)
+        s <- snapshot w
+        (snQueued s, snRefused s) `shouldBe` (0, 0)
+
+    it "drops a review the run before had already seen refused" $ do
+      f <- newFake
+      let leftover = (review 1) { eRefusals = 1 }
+      atomically $ do
+        writeTVar (fDisk f) [leftover]
+        writeTVar (fDue f) (Just (Set.fromList [aid 1]))
+        writeTVar (fReply f) (always (Fail (httpErr 422 "Unprocessable Entity")))
+      withWorker (depsFor f) [leftover] $ \w -> do
+        eventually "dropped" ((== 1) . snDropped <$> snapshot w)
+        diskIds f >>= (`shouldBe` [])
 
     it "does not hold up the reviews behind one that was set aside" $ do
       f <- newFake
@@ -355,8 +400,8 @@ spec = describe "SubmitWorker" $ do
         writeTVar (fReply f) (byId (\a -> if a == aid 1 then Fail (httpErr 422 "Unprocessable Entity") else Accept))
       withWorker (depsFor f) [] $ \w -> do
         enqueue w [review 1, review 2]
-        out <- awaitSettled w [aid 1, aid 2] (pure ())
-        M.lookup (aid 2) out `shouldBe` Just (Delivered guru)
+        out <- awaitSettled w [key 1, key 2] (pure ())
+        M.lookup (key 2) out `shouldBe` Just (Delivered (Reviewed guru))
         diskIds f >>= (`shouldBe` [aid 1])
 
     it "stays queued when it cannot find out which it is" $ do
@@ -391,7 +436,7 @@ spec = describe "SubmitWorker" $ do
       f <- newFake
       withWorker (depsFor f) [] $ \w -> do
         enqueue w [review 1, review 1]
-        _ <- awaitSettled w [aid 1] (pure ())
+        _ <- awaitSettled w [key 1] (pure ())
         -- The end-of-batch submission hands over everything again.
         enqueue w [review 1]
         settle
@@ -402,10 +447,10 @@ spec = describe "SubmitWorker" $ do
       f <- newFake
       withWorker (depsFor f) [] $ \w -> do
         enqueue w [review 1]
-        _ <- awaitSettled w [aid 1] (pure ())
+        _ <- awaitSettled w [key 1] (pure ())
         beginBatch w
         enqueue w [review 1]
-        _ <- awaitSettled w [aid 1] (pure ())
+        _ <- awaitSettled w [key 1] (pure ())
         (length <$> postsOf f (aid 1)) >>= (`shouldBe` 2)
 
     it "lists what is still in the outbox, set-aside reviews included" $ do
@@ -415,15 +460,15 @@ spec = describe "SubmitWorker" $ do
         writeTVar (fReply f) (byId (\a -> if a == aid 1 then Fail (httpErr 422 "Unprocessable Entity") else Accept))
       withWorker (depsFor f) [] $ \w -> do
         enqueue w [review 1, review 2]
-        _ <- awaitSettled w [aid 1, aid 2] (pure ())
-        outboxIds w >>= (`shouldBe` Set.fromList [aid 1])
+        _ <- awaitSettled w [key 1, key 2] (pure ())
+        outboxIds w ReviewKind >>= (`shouldBe` Set.fromList [aid 1])
 
   describe "when things go wrong around it" $ do
     it "says so when the outbox cannot be written, and still sends" $ do
       f <- newFake
       atomically (writeTVar (fDiskFails f) True)
       hold <- newEmptyMVar
-      let deps = (depsFor f) { dPost = \p ts -> takeMVar hold >> dPost (depsFor f) p ts }
+      let deps = (depsFor f) { dSend = \p ts -> takeMVar hold >> dSend (depsFor f) p ts }
       withWorker deps [] $ \w -> do
         enqueue w [review 1]
         (snDiskError <$> snapshot w) >>= (`shouldBe` Just "No space left on device")
@@ -433,7 +478,7 @@ spec = describe "SubmitWorker" $ do
     it "leaves the review on disk when it is stopped mid-request" $ do
       f <- newFake
       never <- newEmptyMVar
-      let stuck = (depsFor f) { dPost = \_ _ -> takeMVar never }
+      let stuck = (depsFor f) { dSend = \_ _ -> takeMVar never }
       withWorker stuck [] $ \w -> do
         enqueue w [review 1]
         settle
@@ -448,8 +493,8 @@ spec = describe "SubmitWorker" $ do
       f <- newFake
       withWorker (depsFor f) [] $ \w -> do
         enqueue w [review 1]
-        _ <- awaitSettled w [aid 1] (pure ())
-        outcomes w >>= (`shouldBe` M.fromList [(aid 1, (review 1, Delivered guru))])
+        _ <- awaitSettled w [key 1] (pure ())
+        outcomes w >>= (`shouldBe` M.fromList [(key 1, (review 1, Delivered (Reviewed guru)))])
 
   describe "drain" $ do
     it "returns once the outbox is empty" $ do
@@ -472,7 +517,7 @@ spec = describe "SubmitWorker" $ do
     it "gives up after its time when a request simply hangs" $ do
       f <- newFake
       never <- newEmptyMVar
-      let stuck = (depsFor f) { dPost = \_ _ -> takeMVar never }
+      let stuck = (depsFor f) { dSend = \_ _ -> takeMVar never }
       withWorker stuck [] $ \w -> do
         enqueue w [review 1]
         s <- drain w 0.05

@@ -49,7 +49,7 @@ library
       , ForecastCache
       , History
       , JsonStore
-      , PendingReviews
+      , Outbox
       , Romaji
       , Srs
       , SubmitWorker

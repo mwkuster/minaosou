@@ -910,6 +910,7 @@ applySync (snap, confirmed) st = st
 syncNeedsAttention :: SW.Snapshot -> Bool
 syncNeedsAttention s =
   SW.snRefused s > 0
+  || SW.snDropped s > 0
   || SW.snDiskError s /= Nothing
   || (SW.snQueued s > 0 && SW.snLink s /= SW.Online)
 
@@ -921,7 +922,7 @@ syncStatusText now s
   | null parts = Nothing
   | otherwise  = Just (T.pack ("↑ " <> intercalate " · " parts))
   where
-    parts  = sent ++ waiting ++ refused ++ disk
+    parts  = sent ++ waiting ++ refused ++ dropped ++ disk
     queued = SW.snQueued s
     sent   = [ show (SW.snSent s) <> " sent" | SW.snSent s > 0 ]
     waiting
@@ -943,6 +944,8 @@ syncStatusText now s
             ]
     refused = [ show (SW.snRefused s) <> " refused by WaniKani (kept for next run)"
               | SW.snRefused s > 0 ]
+    dropped = [ show (SW.snDropped s) <> " refused again and dropped (will be asked again)"
+              | SW.snDropped s > 0 ]
     disk    = [ "⚠ unsent reviews could not be saved: " <> clip 40 e
               | Just e <- [SW.snDiskError s] ]
     secsUntil t =

@@ -1,22 +1,26 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
--- | Background delivery of reviews to WaniKani.
+-- | Background delivery to WaniKani of what a session has done.
 --
 -- Every review that is to be sent goes through here, whether it was handed
 -- over the moment its item was completed (@submit_as_you_go@) or all at once
 -- at the end of the batch. The rule that makes it safe to send in the
 -- background is the order of operations:
 --
---   1. the review is written to the outbox file ('PendingReviews'),
---   2. it is POSTed,
+--   1. the entry is written to the outbox file ('Outbox'),
+--   2. it is sent,
 --   3. it is removed from the outbox once WaniKani has acknowledged it.
 --
 -- Whatever goes wrong between 1 and 3 -- the network, a rejected request,
 -- the process being killed -- the answer is still on disk, and the next run
--- starts by loading that file into a new worker. A review can therefore be
+-- starts by loading that file into a new worker. An entry can therefore be
 -- sent twice (acknowledgement lost, then retried), never zero times; and
 -- WaniKani turns the second one away itself, since recording a review moves
 -- the assignment out of the review queue (see 'decide').
+--
+-- The worker does not know what a review is. It moves 'Outbox.Entry's,
+-- keyed by kind and assignment, through 'dSend'; what is in one, and what
+-- comes back for it (a 'Receipt'), is the caller's business.
 --
 -- Nothing is pushed to whoever is watching: the state is there to be read
 -- ('snapshot', 'outcomes') whenever the UI next redraws. A worker that called
@@ -35,7 +39,7 @@ module SubmitWorker
   , defaultBackoff
   , defaultWaveSize
 
-    -- * Handing over reviews
+    -- * Handing over
   , enqueue
   , retryNow
   , beginBatch
@@ -45,7 +49,10 @@ module SubmitWorker
   , Link(..)
   , Snapshot(..)
   , emptySnapshot
+  , Receipt(..)
   , Outcome(..)
+  , isFinal
+  , maxRefusals
   , snapshot
   , outcomes
   , noteThrottled
@@ -60,7 +67,7 @@ module SubmitWorker
   ) where
 
 import qualified Api
-import PendingReviews (PendingReview(..), retryCreatedAt)
+import Outbox (Entry(..), Key, Kind, entryKey, entryKind, retryStamp)
 import Util (httpStatus, shortErr, trySync)
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
@@ -81,18 +88,20 @@ import Data.Time (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime)
 
 -- | The outside world, as the worker sees it.
 data Deps = Deps
-  { dPost :: PendingReview -> Maybe UTCTime -> IO Api.ReviewResult
-    -- ^ POST one review with the given @created_at@; throws on failure.
-  , dStillAvailable :: [Api.AssignmentId] -> IO (Set Api.AssignmentId)
-    -- ^ Which of these assignments WaniKani still lists as due; may throw.
-  , dPersist :: [PendingReview] -> IO (Either String ())
+  { dSend :: Entry -> Maybe UTCTime -> IO Receipt
+    -- ^ Send one entry, naming the given time for when it happened (or
+    -- letting WaniKani stamp it); throws on failure.
+  , dStillOpen :: Kind -> [Api.AssignmentId] -> IO (Set Api.AssignmentId)
+    -- ^ Which of these assignments WaniKani still has waiting for an entry
+    -- of this kind -- for a review, which are still due. May throw.
+  , dPersist :: [Entry] -> IO (Either String ())
     -- ^ Replace the outbox file with this list.
   , dNow :: IO UTCTime
   , dBackoff :: Int -> NominalDiffTime
     -- ^ How long to stay away after the n-th consecutive failed attempt
     -- (counted from 0).
   , dWaveSize :: Int
-    -- ^ How many reviews are in flight at once while the link is up.
+    -- ^ How many entries are in flight at once while the link is up.
   }
 
 -- | 2s, 4s, 8s … capped at a minute. The cap is what an offline session
@@ -106,7 +115,7 @@ defaultBackoff n = fromIntegral (min 60 (2 * 2 ^ min 5 (max 0 n) :: Int))
 defaultWaveSize :: Int
 defaultWaveSize = 8
 
--- | Whether reviews are getting through.
+-- | Whether anything is getting through.
 data Link
   = Online
   | Offline UTCTime String
@@ -117,22 +126,51 @@ data Link
     -- so nothing is sent until 'retryNow'.
   deriving (Show, Eq)
 
--- | What became of one review.
+-- | What WaniKani answered when it took an entry.
+newtype Receipt
+  = Reviewed Api.ReviewResult
+  deriving (Show, Eq)
+
+-- | What became of one entry.
 data Outcome
-  = Delivered Api.ReviewResult
+  = Delivered Receipt
   | AlreadyRecorded
     -- ^ WaniKani had it already: an earlier attempt got through and only its
     -- acknowledgement was lost.
   | Refused String
-    -- ^ WaniKani rejected this particular review. It stays in the outbox --
-    -- an answered review is never thrown away -- but is not tried again
-    -- until 'retryNow' or the next run.
+    -- ^ WaniKani rejected this particular entry. It stays in the outbox, but
+    -- is not tried again until 'retryNow' or the next run.
+  | Dropped String
+    -- ^ WaniKani rejected it 'maxRefusals' times, and it has been taken out
+    -- of the outbox. See 'maxRefusals' for why that is the lesser evil.
   deriving (Show, Eq)
+
+-- | Whether an outcome is the last word on its entry. A 'Refused' one is
+-- not: it is still in the outbox and will be tried again.
+isFinal :: Outcome -> Bool
+isFinal (Refused _) = False
+isFinal _           = True
+
+-- | How often WaniKani may turn an entry down outright before it is given
+-- up on.
+--
+-- An answered review is not thrown away lightly, and a refusal is not: the
+-- entry is kept and tried again on the next run (or on request). But kept
+-- for ever, it does more harm than a lost answer. An assignment with a
+-- review in the outbox is left out of every batch -- WaniKani still lists it
+-- as due, and it must not be asked twice -- so one review WaniKani will
+-- never take would keep its item from ever being reviewed again, until
+-- someone edited the file by hand. After a second refusal on a separate
+-- attempt the entry is dropped, visibly, and the item comes back to be
+-- answered afresh.
+maxRefusals :: Int
+maxRefusals = 2
 
 -- | The worker's state at a glance, for a status line.
 data Snapshot = Snapshot
   { snQueued    :: Int            -- ^ waiting to be sent, retried automatically
   , snRefused   :: Int            -- ^ in the outbox but set aside (see 'Refused')
+  , snDropped   :: Int            -- ^ given up on since the worker started (see 'Dropped')
   , snSent      :: Int            -- ^ confirmed by WaniKani since 'beginBatch'
   , snLink      :: Link
   , snResumeAt  :: Maybe UTCTime  -- ^ the rate limiter is holding requests until then
@@ -140,16 +178,18 @@ data Snapshot = Snapshot
   } deriving (Show, Eq)
 
 emptySnapshot :: Snapshot
-emptySnapshot = Snapshot 0 0 0 Online Nothing Nothing
+emptySnapshot = Snapshot 0 0 0 0 Online Nothing Nothing
 
 data Worker = Worker
   { wDeps     :: Deps
-  , wOutbox   :: TVar [PendingReview]
+  , wOutbox   :: TVar [Entry]
     -- ^ Mirrors the outbox file, oldest first.
-  , wResults  :: TVar (M.Map Api.AssignmentId (PendingReview, Outcome))
-  , wRefused  :: TVar (M.Map Api.AssignmentId String)
-  , wUnstamped :: TVar (Set Api.AssignmentId)
-    -- ^ Reviews whose @created_at@ WaniKani would not accept; sent without.
+  , wResults  :: TVar (M.Map Key (Entry, Outcome))
+  , wRefused  :: TVar (M.Map Key String)
+    -- ^ Entries set aside for now; a subset of the outbox.
+  , wUnstamped :: TVar (Set Key)
+    -- ^ Entries whose timestamp WaniKani would not accept; sent without.
+  , wDropped  :: TVar Int
   , wLink     :: TVar Link
   , wFailures :: TVar Int
   , wNudge    :: TVar Bool
@@ -166,16 +206,16 @@ data Worker = Worker
 -- Policy
 --------------------------------------------------------------------------------
 
--- | What a POST's result means for the review, before anything else is known.
+-- | What a request's result means for the entry, before anything else is known.
 data Verdict
-  = VDelivered Api.ReviewResult
+  = VDelivered Receipt
   | VTransient String  -- ^ nothing wrong with the review; try again later
   | VRejected String   -- ^ HTTP 422: ambiguous, see 'decide'
   | VRefused String    -- ^ another 4xx about this request
   | VFatal String      -- ^ the token is not accepted
   deriving (Show, Eq)
 
-classify :: Either SomeException Api.ReviewResult -> Verdict
+classify :: Either SomeException Receipt -> Verdict
 classify (Right r) = VDelivered r
 classify (Left e)  = case httpStatus e of
   Just 422 -> VRejected msg
@@ -194,10 +234,11 @@ data Action
   | RetryUnstamped  -- ^ send again at once, letting WaniKani stamp the time
   | Hold String     -- ^ leave queued; the link is down
   | SetAside String -- ^ leave in the outbox, stop retrying this session
+  | Drop String     -- ^ refused once too often: take it out of the outbox
   | Halt String
   deriving (Show, Eq)
 
--- | What to do with one review after its POST.
+-- | What to do with one entry after it was sent.
 --
 -- The interesting case is 422. WaniKani answers "created_at must be in the
 -- acceptable time range" both when the timestamp is ahead of its clock and
@@ -208,22 +249,29 @@ data Action
 -- the timestamp is the suspect and the review goes again without one.
 decide
   :: Maybe (Set Api.AssignmentId)
-     -- ^ the assignments still due, or 'Nothing' if that could not be asked
+     -- ^ the assignments still open for this kind of entry, or 'Nothing' if
+     -- that could not be asked
   -> Bool
-     -- ^ whether this attempt named a @created_at@
-  -> Api.AssignmentId
+     -- ^ whether this attempt named a timestamp
+  -> Entry
   -> Verdict
   -> Action
 decide _ _ _ (VDelivered r)  = Settle (Delivered r)
 decide _ _ _ (VTransient e)  = Hold e
-decide _ _ _ (VRefused e)    = SetAside e
+decide _ _ p (VRefused e)    = refuse p e
 decide _ _ _ (VFatal e)      = Halt e
-decide still stamped aid (VRejected e) = case still of
+decide still stamped p (VRejected e) = case still of
   Nothing -> Hold e
-  Just due
-    | not (aid `Set.member` due) -> Settle AlreadyRecorded
-    | stamped                    -> RetryUnstamped
-    | otherwise                  -> SetAside e
+  Just open
+    | not (eAssignment p `Set.member` open) -> Settle AlreadyRecorded
+    | stamped                               -> RetryUnstamped
+    | otherwise                             -> refuse p e
+
+-- | Set a refused entry aside, or give up on it at the last refusal.
+refuse :: Entry -> String -> Action
+refuse p e
+  | eRefusals p + 1 >= maxRefusals = Drop e
+  | otherwise                      = SetAside e
 
 --------------------------------------------------------------------------------
 -- Lifecycle
@@ -232,13 +280,14 @@ decide still stamped aid (VRejected e) = case still of
 -- | Run an action with a worker delivering in the background, starting with
 -- whatever the outbox already held. The worker thread is stopped when the
 -- action ends; anything it had not delivered is on disk.
-withWorker :: Deps -> [PendingReview] -> (Worker -> IO a) -> IO a
+withWorker :: Deps -> [Entry] -> (Worker -> IO a) -> IO a
 withWorker deps initial act = do
   w <- Worker deps
          <$> newTVarIO initial
          <*> newTVarIO M.empty
          <*> newTVarIO M.empty
          <*> newTVarIO Set.empty
+         <*> newTVarIO 0
          <*> newTVarIO Online
          <*> newTVarIO 0
          <*> newTVarIO False
@@ -251,18 +300,19 @@ withWorker deps initial act = do
 snapshot :: Worker -> IO Snapshot
 snapshot = atomically . snapshotSTM
 
--- | What has become of the reviews handed over since 'beginBatch', each with
--- the review it is about. A review that is still queued has no entry.
-outcomes :: Worker -> IO (M.Map Api.AssignmentId (PendingReview, Outcome))
+-- | What has become of the entries handed over since 'beginBatch', each with
+-- the entry it is about. One that is still queued is not in the map.
+outcomes :: Worker -> IO (M.Map Key (Entry, Outcome))
 outcomes = readTVarIO . wResults
 
 snapshotSTM :: Worker -> STM Snapshot
 snapshotSTM w = do
   outbox  <- readTVar (wOutbox w)
   refused <- readTVar (wRefused w)
-  let nRefused = length (filter ((`M.member` refused) . prAssignmentId) outbox)
+  let nRefused = length (filter ((`M.member` refused) . entryKey) outbox)
   Snapshot (length outbox - nRefused) nRefused
-    <$> readTVar (wSent w)
+    <$> readTVar (wDropped w)
+    <*> readTVar (wSent w)
     <*> readTVar (wLink w)
     <*> readTVar (wResumeAt w)
     <*> readTVar (wDiskErr w)
@@ -274,42 +324,44 @@ snapshotSTM w = do
 beginBatch :: Worker -> IO ()
 beginBatch w = atomically $ writeTVar (wResults w) M.empty >> writeTVar (wSent w) 0
 
--- | The assignments with a review still in the outbox. Read this /before/
--- asking WaniKani what is due: such an assignment is still listed there, and
--- must not be asked again.
-outboxIds :: Worker -> IO (Set Api.AssignmentId)
-outboxIds w = Set.fromList . map prAssignmentId <$> readTVarIO (wOutbox w)
+-- | The assignments with an entry of this kind still in the outbox. Read
+-- this /before/ asking WaniKani what is due: such an assignment is still
+-- listed there, and must not be asked again.
+outboxIds :: Worker -> Kind -> IO (Set Api.AssignmentId)
+outboxIds w kind =
+  Set.fromList . map eAssignment . filter ((== kind) . entryKind) <$> readTVarIO (wOutbox w)
 
 -- | Record that the rate limiter is holding requests back until then.
 noteThrottled :: Worker -> UTCTime -> IO ()
 noteThrottled w t = atomically $ modifyTVar' (wResumeAt w) (Just . maybe t (max t))
 
 --------------------------------------------------------------------------------
--- Handing over reviews
+-- Handing over
 --------------------------------------------------------------------------------
 
--- | Hand reviews over for delivery. They are on disk when this returns.
+-- | Hand entries over for delivery. They are on disk when this returns.
 --
--- Idempotent per batch: a review for an assignment that is already queued,
--- or already confirmed since 'beginBatch', is ignored -- which is what lets
--- the end-of-batch submission hand over every review again without sorting
--- out which ones went out earlier.
-enqueue :: Worker -> [PendingReview] -> IO ()
-enqueue w prs =
+-- Idempotent per batch: an entry whose key is already queued, or already
+-- confirmed since 'beginBatch', is ignored -- which is what lets the
+-- end-of-batch submission hand over every review again without sorting out
+-- which ones went out earlier. The key includes the kind, so that one kind
+-- of entry for an assignment never stands in for another.
+enqueue :: Worker -> [Entry] -> IO ()
+enqueue w entries =
   withMVar (wDiskLock w) $ \_ -> do
     (outbox, fresh) <- atomically $ do
       outbox  <- readTVar (wOutbox w)
       results <- readTVar (wResults w)
-      let queued = Set.fromList (map prAssignmentId outbox)
-          done a = case snd <$> M.lookup a results of
+      let queued = Set.fromList (map entryKey outbox)
+          done k = case snd <$> M.lookup k results of
                      Just (Delivered _)   -> True
                      Just AlreadyRecorded -> True
                      _                    -> False
           keep (seen, acc) p
-            | a `Set.member` seen || done a = (seen, acc)
-            | otherwise                     = (Set.insert a seen, p : acc)
-            where a = prAssignmentId p
-      pure (outbox, reverse (snd (foldl keep (queued, []) prs)))
+            | k `Set.member` seen || done k = (seen, acc)
+            | otherwise                     = (Set.insert k seen, p : acc)
+            where k = entryKey p
+      pure (outbox, reverse (snd (foldl keep (queued, []) entries)))
     unless (null fresh) $ do
       -- Disk first. Only then does the dispatcher get to see them.
       writeOutbox w (outbox ++ fresh)
@@ -325,7 +377,7 @@ persist :: Worker -> IO ()
 persist w = withMVar (wDiskLock w) $ \_ -> readTVarIO (wOutbox w) >>= writeOutbox w
 
 -- | Callers hold 'wDiskLock'.
-writeOutbox :: Worker -> [PendingReview] -> IO ()
+writeOutbox :: Worker -> [Entry] -> IO ()
 writeOutbox w prs = do
   r <- trySync (dPersist (wDeps w) prs)
   atomically . writeTVar (wDiskErr w) $ case r of
@@ -386,12 +438,12 @@ dispatcher w = loop
             writeTVar (wLink w) Online
             writeTVar (wFailures w) 0
 
--- | Reviews that may be sent now: in the outbox and not set aside.
-dispatchable :: Worker -> STM [PendingReview]
+-- | Entries that may be sent now: in the outbox and not set aside.
+dispatchable :: Worker -> STM [Entry]
 dispatchable w = do
   outbox  <- readTVar (wOutbox w)
   refused <- readTVar (wRefused w)
-  pure (filter (not . (`M.member` refused) . prAssignmentId) outbox)
+  pure (filter (not . (`M.member` refused) . entryKey) outbox)
 
 -- | A 'TVar' that turns 'True' after the given number of seconds. (Not
 -- 'registerDelay', which needs the threaded runtime the test suite is not
@@ -412,46 +464,62 @@ goOffline w err = do
     writeTVar (wFailures w) (n + 1)
     writeTVar (wLink w) (Offline (addUTCTime (dBackoff (wDeps w) n) now) err)
 
--- | Send a set of reviews at once and act on what comes back.
-runWave :: Worker -> [PendingReview] -> IO ()
+-- | Send a set of entries at once and act on what comes back.
+runWave :: Worker -> [Entry] -> IO ()
 runWave w wave = do
   let deps = wDeps w
   now       <- dNow deps
   unstamped <- readTVarIO (wUnstamped w)
   let stampFor p
-        | prAssignmentId p `Set.member` unstamped = Nothing
-        | otherwise                               = retryCreatedAt now p
-  posted <- mapConcurrently
-              (\p -> do
-                 let ts = stampFor p
-                 r <- trySync (dPost deps p ts)
-                 pure (p, isJust ts, classify r))
-              wave
-  -- One availability question for every 422 in the wave. It is a network
-  -- call made right after others failed, so it may well fail too -- in which
-  -- case those reviews simply stay queued.
-  let rejected = [ prAssignmentId p | (p, _, VRejected _) <- posted ]
-  still <- if null rejected
-             then pure Nothing
-             else either (const Nothing) Just <$> trySync (dStillAvailable deps rejected)
-  let actions = [ (p, decide still stamped (prAssignmentId p) v) | (p, stamped, v) <- posted ]
-      settled = [ (p, o) | (p, Settle o) <- actions ]
+        | entryKey p `Set.member` unstamped = Nothing
+        | otherwise                         = retryStamp now p
+  sent <- mapConcurrently
+            (\p -> do
+               let ts = stampFor p
+               r <- trySync (dSend deps p ts)
+               pure (p, isJust ts, classify r))
+            wave
+  -- One question per kind for every 422 in the wave. It is a network call
+  -- made right after others failed, so it may well fail too -- in which case
+  -- those entries simply stay queued.
+  let rejected = M.fromListWith (++) [ (entryKind p, [eAssignment p]) | (p, _, VRejected _) <- sent ]
+  open <- M.traverseWithKey
+            (\kind aids -> either (const Nothing) Just <$> trySync (dStillOpen deps kind aids))
+            rejected
+  let stillOpen p = M.findWithDefault Nothing (entryKind p) open
+      actions = [ (p, decide (stillOpen p) stamped p v) | (p, stamped, v) <- sent ]
+      changed = not (null [ () | (_, a) <- actions, touchesFile a ])
       holds   = [ e | (_, Hold e) <- actions ]
       halts   = [ e | (_, Halt e) <- actions ]
+      touchesFile a = case a of
+        Settle _   -> True
+        SetAside _ -> True   -- the refusal is counted in the file
+        Drop _     -> True
+        _          -> False
 
   atomically $ do
     forM_ actions $ \(p, action) -> do
-      let aid = prAssignmentId p
+      let k        = entryKey p
+          leave    = modifyTVar' (wOutbox w) (filter ((/= k) . entryKey))
+          record o = modifyTVar' (wResults w) (M.insert k (p, o))
       case action of
         Settle o -> do
-          modifyTVar' (wOutbox w) (filter ((/= aid) . prAssignmentId))
-          modifyTVar' (wResults w) (M.insert aid (p, o))
-          modifyTVar' (wUnstamped w) (Set.delete aid)
+          leave
+          record o
+          modifyTVar' (wUnstamped w) (Set.delete k)
           modifyTVar' (wSent w) (+ 1)
-        RetryUnstamped -> modifyTVar' (wUnstamped w) (Set.insert aid)
+        RetryUnstamped -> modifyTVar' (wUnstamped w) (Set.insert k)
         SetAside e -> do
-          modifyTVar' (wRefused w) (M.insert aid e)
-          modifyTVar' (wResults w) (M.insert aid (p, Refused e))
+          modifyTVar' (wOutbox w)
+            (map (\q -> if entryKey q == k then q { eRefusals = eRefusals q + 1 } else q))
+          modifyTVar' (wRefused w) (M.insert k e)
+          record (Refused e)
+        Drop e -> do
+          leave
+          record (Dropped e)
+          modifyTVar' (wRefused w) (M.delete k)
+          modifyTVar' (wUnstamped w) (Set.delete k)
+          modifyTVar' (wDropped w) (+ 1)
         Hold _ -> pure ()
         Halt _ -> pure ()
     -- The limiter's hold is over once requests are coming back.
@@ -462,23 +530,23 @@ runWave w wave = do
     (_, e : _) -> goOffline w e
     _          -> atomically (writeTVar (wLink w) Online >> writeTVar (wFailures w) 0)
 
-  -- Acknowledged reviews leave the file only now, after the fact: dying
-  -- between the POST and this write resends a review WaniKani already has,
-  -- which it turns away, rather than losing one it does not.
-  unless (null settled) (persist w)
+  -- Acknowledged entries leave the file only now, after the fact: dying
+  -- between the request and this write resends something WaniKani already
+  -- has, which it turns away, rather than losing something it does not.
+  when changed (persist w)
 
 --------------------------------------------------------------------------------
 -- Waiting
 --------------------------------------------------------------------------------
 
--- | Wait until each of these assignments' reviews has an outcome, or until
--- it is clear that the rest are not going out for now (the link is down).
--- Returns the outcomes there are; an assignment missing from the map is
--- still queued. @onSettled@ is called once per review as outcomes arrive.
-awaitSettled :: Worker -> [Api.AssignmentId] -> IO () -> IO (M.Map Api.AssignmentId Outcome)
-awaitSettled w aids onSettled = go 0
+-- | Wait until each of these entries has an outcome, or until it is clear
+-- that the rest are not going out for now (the link is down). Returns the
+-- outcomes there are; a key missing from the map is still queued.
+-- @onSettled@ is called once per entry as outcomes arrive.
+awaitSettled :: Worker -> [Key] -> IO () -> IO (M.Map Key Outcome)
+awaitSettled w keys onSettled = go 0
   where
-    wanted = Set.fromList aids
+    wanted = Set.fromList keys
     go seen = do
       (mine, finished) <- atomically $ do
         results <- readTVar (wResults w)

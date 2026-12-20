@@ -5,7 +5,7 @@ import qualified Api
 import qualified Config
 import qualified ForecastCache
 import qualified History
-import qualified PendingReviews
+import qualified Outbox
 import qualified Srs
 import qualified SubmitWorker
 import qualified Tui
@@ -158,22 +158,21 @@ main = do
         -- Reviews an earlier run answered but did not get to WaniKani. The
         -- worker starts with them queued, so they go out in the background
         -- while this session is already under way.
-        leftovers <- PendingReviews.loadPendingReviews
-        when (not (null leftovers)) $
-          putStrLn $ "Sending " <> show (length leftovers)
-                  <> " review(s) an earlier session could not get to WaniKani."
+        loaded <- Outbox.loadOutbox
+        let leftovers = Outbox.ldEntries loaded
+        reportOutboxLoad loaded
 
         let deps = SubmitWorker.Deps
-              { SubmitWorker.dPost = \p createdAt ->
-                  Api.createReview t
-                    (PendingReviews.prAssignmentId p)
-                    (PendingReviews.prWrongMeaning p)
-                    (PendingReviews.prWrongReading p)
-                    createdAt
-              , SubmitWorker.dStillAvailable = \ids -> do
-                  now' <- getCurrentTime
-                  Api.getStillAvailableAssignmentIds t now' ids
-              , SubmitWorker.dPersist  = PendingReviews.savePendingReviewsDurably
+              { SubmitWorker.dSend = \e stamp -> case Outbox.eWhat e of
+                  Outbox.Review wrongMeaning wrongReading ->
+                    SubmitWorker.Reviewed <$>
+                      Api.createReview t (Outbox.eAssignment e) wrongMeaning wrongReading stamp
+              , SubmitWorker.dStillOpen = \kind ids -> case kind of
+                  Outbox.ReviewKind -> do
+                    now' <- getCurrentTime
+                    Api.getStillAvailableAssignmentIds t now' ids
+              -- Entries this version cannot read ride along on every write.
+              , SubmitWorker.dPersist  = Outbox.saveOutbox (Outbox.ldForeign loaded)
               , SubmitWorker.dNow      = getCurrentTime
               , SubmitWorker.dBackoff  = SubmitWorker.defaultBackoff
               , SubmitWorker.dWaveSize = SubmitWorker.defaultWaveSize
@@ -192,7 +191,7 @@ main = do
                   -- Read before asking what is due: a review delivered in
                   -- between is then merely left out of this batch, never
                   -- asked twice.
-                  inOutbox <- SubmitWorker.outboxIds worker
+                  inOutbox <- SubmitWorker.outboxIds worker Outbox.ReviewKind
                   now2 <- getCurrentTime
                   asAll <- Api.getAvailableAssignments t now2 n
                   let as = filter (\a -> not (Api.asId a `Set.member` inOutbox)) asAll
@@ -217,7 +216,7 @@ main = do
                           hooks = Tui.SyncHooks
                             { Tui.shEnqueue = \sub -> do
                                 answeredAt <- getCurrentTime
-                                SubmitWorker.enqueue worker [toPending answeredAt sub]
+                                SubmitWorker.enqueue worker [toEntry answeredAt sub]
                             , Tui.shRetryNow = SubmitWorker.retryNow worker
                             , Tui.shPoll     = pollSync worker asgToInfo
                             }
@@ -266,11 +265,11 @@ main = do
                 -- same path, and the same guarantees.
                 submitBatchCore asgToInfo report subs = do
                   ts <- getCurrentTime
-                  SubmitWorker.enqueue worker (map (toPending ts) subs)
+                  SubmitWorker.enqueue worker (map (toEntry ts) subs)
                   outcomes <- SubmitWorker.awaitSettled worker
-                                (map Tui.subAssignmentId subs)
+                                (map reviewKey subs)
                                 (report Tui.ReviewPosted)
-                  let outcomeOf s = M.lookup (Tui.subAssignmentId s) outcomes
+                  let outcomeOf s = M.lookup (reviewKey s) outcomes
                       details     = [ (Tui.subAssignmentId s, fmtSub asgToInfo s (outcomeOf s)) | s <- subs ]
                       tally       = submitTally (map outcomeOf subs)
                       submitMsg   = submitSummary tally
@@ -290,7 +289,7 @@ main = do
                       -- network blip on this trailing status check throw
                       -- away those per-item results.
                       statusResult <- try (do
-                        inOutbox <- SubmitWorker.outboxIds worker
+                        inOutbox <- SubmitWorker.outboxIds worker Outbox.ReviewKind
                         summary2 <- Api.getSummary t
                         as2      <- Api.getAvailableAssignments t now2 n
                         pure (summary2, filter (\a -> not (Api.asId a `Set.member` inOutbox)) as2))
@@ -674,12 +673,14 @@ fetchSubjectContext t sms subjects = do
     ]
 
 -- | A review as the outbox stores it. The time is when it was handed over,
--- which a later retry passes on as @created_at@ ('PendingReviews.
--- retryCreatedAt'); a first attempt made right away names no time at all.
-toPending :: UTCTime -> Tui.Submission -> PendingReviews.PendingReview
-toPending ts s =
-  PendingReviews.PendingReview
-    (Tui.subAssignmentId s) (Tui.subWrongMeaning s) (Tui.subWrongReading s) ts
+-- which a later retry passes on as @created_at@ ('Outbox.retryStamp'); a
+-- first attempt made right away names no time at all.
+toEntry :: UTCTime -> Tui.Submission -> Outbox.Entry
+toEntry ts s =
+  Outbox.reviewEntry ts (Tui.subAssignmentId s) (Tui.subWrongMeaning s) (Tui.subWrongReading s)
+
+reviewKey :: Tui.Submission -> Outbox.Key
+reviewKey s = (Outbox.ReviewKind, Tui.subAssignmentId s)
 
 -- | What the TUI shows of the delivery: the worker's state, and the
 -- Done-screen line of each review of this batch that has an outcome. One
@@ -692,13 +693,30 @@ pollSync
 pollSync worker asgToInfo = do
   snap     <- SubmitWorker.snapshot worker
   outcomes <- SubmitWorker.outcomes worker
-  let line (p, outcome) = fmtSub asgToInfo (fromPending p) (Just outcome)
-  pure (snap, line <$> M.restrictKeys outcomes (M.keysSet asgToInfo))
+  pure ( snap
+       , M.fromList
+           [ (aid, fmtSub asgToInfo (Tui.Submission aid wrongMeaning wrongReading) (Just outcome))
+           | ((Outbox.ReviewKind, aid), (e, outcome)) <- M.toList outcomes
+           , aid `M.member` asgToInfo
+           , Outbox.Review wrongMeaning wrongReading <- [Outbox.eWhat e]
+           ]
+       )
 
-fromPending :: PendingReviews.PendingReview -> Tui.Submission
-fromPending p =
-  Tui.Submission
-    (PendingReviews.prAssignmentId p) (PendingReviews.prWrongMeaning p) (PendingReviews.prWrongReading p)
+-- | Say so when the outbox was not found the way it was left: reviews still
+-- to be sent, entries from a newer version, or a file that had to be moved
+-- out of the way.
+reportOutboxLoad :: Outbox.Loaded -> IO ()
+reportOutboxLoad loaded = do
+  let entries = Outbox.ldEntries loaded
+  when (not (null entries)) $
+    putStrLn $ "Sending " <> show (length entries)
+            <> " review(s) an earlier session could not get to WaniKani."
+  when (not (null (Outbox.ldForeign loaded))) $
+    hPutStrLn stderr $ "Note: the outbox holds " <> show (length (Outbox.ldForeign loaded))
+                    <> " entry(ies) this version of minaosou does not understand. They are left in place."
+  forM_ (Outbox.ldSetAside loaded) $ \aside ->
+    hPutStrLn stderr $ "Warning: the outbox file could not be read and has been moved to " <> aside
+                    <> ". Reviews it held have not been sent."
 
 -- | Before the program exits: give reviews that are on their way a moment
 -- to arrive, then say what is left. Anything left is in the outbox file and
@@ -710,7 +728,7 @@ farewell worker = do
     putStrLn ("Sending " <> show (SubmitWorker.snQueued before) <> " remaining review(s)…")
     hFlush stdout
   after <- SubmitWorker.drain worker farewellSeconds
-  path  <- PendingReviews.pendingReviewsPath
+  path  <- Outbox.outboxPath
   when (SubmitWorker.snQueued after > 0) $
     putStrLn $ show (SubmitWorker.snQueued after)
             <> " review(s) could not be sent to WaniKani yet. They are saved in " <> path
@@ -719,6 +737,10 @@ farewell worker = do
     putStrLn $ show (SubmitWorker.snRefused after)
             <> " review(s) were refused by WaniKani. They are kept in " <> path
             <> " for another try next run."
+  when (SubmitWorker.snDropped after > 0) $
+    putStrLn $ show (SubmitWorker.snDropped after)
+            <> " review(s) were refused by WaniKani a second time and have been dropped."
+            <> " Their items will come up for review again."
   forM_ (SubmitWorker.snDiskError after) $ \err ->
     hPutStrLn stderr ("Warning: could not write " <> path <> ": " <> err)
 
@@ -732,6 +754,7 @@ data SubmitTally = SubmitTally
   { stDelivered :: Int
   , stAlready   :: Int  -- ^ WaniKani had them from an earlier attempt
   , stRefused   :: Int
+  , stDropped   :: Int  -- ^ refused once too often; the item will be asked again
   , stPending   :: Int  -- ^ no outcome yet: saved, still being retried
   } deriving (Show, Eq)
 
@@ -740,6 +763,7 @@ submitTally os = SubmitTally
   { stDelivered = length [ () | Just (SubmitWorker.Delivered _) <- os ]
   , stAlready   = length [ () | Just SubmitWorker.AlreadyRecorded <- os ]
   , stRefused   = length [ () | Just (SubmitWorker.Refused _) <- os ]
+  , stDropped   = length [ () | Just (SubmitWorker.Dropped _) <- os ]
   , stPending   = length [ () | Nothing <- os ]
   }
 
@@ -752,6 +776,7 @@ submitSummary tally =
     notes =
          [ show (stAlready tally) <> " already recorded on WaniKani" | stAlready tally > 0 ]
       ++ [ show (stRefused tally) <> " refused, kept for next run"   | stRefused tally > 0 ]
+      ++ [ show (stDropped tally) <> " refused again and dropped"    | stDropped tally > 0 ]
       ++ [ show (stPending tally) <> " not sent yet -- saved, retrying" | stPending tally > 0 ]
 
 -- | "name  status" for a submission, e.g. "字 (word)  incorrect (m:1 r:0)".
@@ -781,9 +806,11 @@ fmtSub asgToInfo s outcome =
   fmtSubBase asgToInfo s <> suffix
   where
     suffix = case outcome of
-      Just (SubmitWorker.Delivered rr)  -> " → " <> Api.srsStageLabel (Api.rrEndingSrsStage rr)
+      Just (SubmitWorker.Delivered (SubmitWorker.Reviewed rr)) ->
+        " → " <> Api.srsStageLabel (Api.rrEndingSrsStage rr)
       Just SubmitWorker.AlreadyRecorded -> " (already recorded on WaniKani)"
       Just (SubmitWorker.Refused e)     -> " (refused: " <> e <> ")"
+      Just (SubmitWorker.Dropped e)     -> " (refused again and dropped, will be asked again: " <> e <> ")"
       Nothing                           -> " (not sent yet)"
 
 -- | Like 'fmtSub', for a leech-only practice round: no WaniKani submission
