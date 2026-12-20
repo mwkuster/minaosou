@@ -138,6 +138,63 @@ stateWith prog subjToAsg = Tui.AppState
   }
 
 --------------------------------------------------------------------------------
+-- Driving the quiz
+--
+-- The tests of the question-and-answer engine go through these few
+-- functions rather than through the state's fields, so that they say what a
+-- session does and keep saying it when the state is rearranged.
+--------------------------------------------------------------------------------
+
+-- | A session about to ask these questions, in this order.
+quizOf :: Int -> [Tui.Q] -> Tui.AppState
+quizOf requeueAfter qs =
+  (stateWith (M.fromList [ (Api.subjId s, Tui.initProgress s) | s <- map Tui.qSubject qs ]) M.empty)
+    { Tui.stQueue        = qs
+    , Tui.stQueueWidget  = L.list Tui.QueueList (Vec.fromList qs) 1
+    , Tui.stRequeueAfter = requeueAfter
+    }
+
+-- | What the person does with the question in front of them.
+answerWith :: T.Text -> Tui.AppState -> Tui.AppState
+answerWith txt st = onCurrent (\q -> Tui.submitAnswer q txt) st
+
+override, acceptMiss, defer :: Tui.AppState -> Tui.AppState
+override   = onCurrent Tui.advanceOverride
+acceptMiss = onCurrent Tui.requeueWrong
+defer      = onCurrent Tui.requeueOnly
+
+onCurrent :: (Tui.Q -> Tui.AppState -> Tui.AppState) -> Tui.AppState -> Tui.AppState
+onCurrent f st = maybe st (\q -> f q st) (Tui.currentQuestion st)
+
+-- | Where the quiz stands, as the person would describe it.
+data Standing = Asking | ShowingWrong T.Text [String] | Saying T.Text | AllDone
+  deriving (Show, Eq)
+
+standing :: Tui.AppState -> Standing
+standing st = case Tui.stMode st of
+  _ | null (Tui.stQueue st) -> AllDone
+  Tui.WrongAnswer given accepted -> ShowingWrong given accepted
+  Tui.Feedback msg               -> Saying msg
+  _                              -> Asking
+
+-- | The questions still to come, as (subject, kind).
+upcoming :: Tui.AppState -> [(Api.SubjectId, Tui.QKind)]
+upcoming st = [ (Api.subjId (Tui.qSubject q), Tui.qKind q) | q <- Tui.stQueue st ]
+
+progressOf :: Api.SubjectId -> Tui.AppState -> Tui.Progress
+progressOf s st = Tui.stProgress st M.! s
+
+-- | Answers counted (correct, wrong, overridden).
+tallies :: Tui.AppState -> (Int, Int, Int)
+tallies st = (Tui.stCorrect st, Tui.stWrong st, Tui.stOverridden st)
+
+typed :: Tui.AppState -> T.Text
+typed = Tui.stInput
+
+typing :: T.Text -> Tui.AppState -> Tui.AppState
+typing txt st = st { Tui.stInput = txt }
+
+--------------------------------------------------------------------------------
 -- Spec
 --------------------------------------------------------------------------------
 
@@ -475,6 +532,161 @@ spec = do
     it "negative k treated as 0 (front)" $
       Api.subjId (Tui.qSubject (head (Tui.requeueAfterK (-1) q0 qs)))
         `shouldBe` Api.subjId kanjiSubj
+
+  -- What a session does with an answer. These pin the engine that reviews
+  -- run on and that lessons are to reuse.
+  describe "answering a question" $ do
+    let kM = mkQ kanjiSubj Tui.QMeaning
+        kR = mkQ kanjiSubj Tui.QReading
+        rM = mkQ radicalSubj Tui.QMeaning
+        vM = mkQ vocabSubj Tui.QMeaning
+        st0 = quizOf 2 [kM, rM, kR, vM]
+
+    describe "correctly" $ do
+      let st = answerWith "sun" st0
+      it "moves on to the next question" $
+        upcoming st `shouldBe` [(sid 2, Tui.QMeaning), (sid 1, Tui.QReading), (sid 3, Tui.QMeaning)]
+      it "says so" $
+        standing st `shouldBe` Saying "✓"
+      it "marks that question of the item as done" $
+        progressOf (sid 1) st `shouldBe` Tui.Progress True True False 0 0
+      it "counts one correct answer" $
+        tallies st `shouldBe` (1, 0, 0)
+      it "leaves the item incomplete while its other question is open" $
+        Tui.itemComplete (progressOf (sid 1) st) `shouldBe` False
+      it "remembers it as the question last dealt with" $
+        Tui.stLastCompleted st `shouldBe` Just kM
+
+    it "accepts a reading typed in romaji" $
+      standing (answerWith "nichi" (quizOf 2 [kR, rM])) `shouldBe` Saying "✓"
+
+    describe "wrongly" $ do
+      let st = answerWith "moon" (typing "moon" st0)
+      it "stays on the question and shows what was expected" $ do
+        standing st `shouldBe` ShowingWrong "moon" ["Sun", "Day"]
+        upcoming st `shouldBe` upcoming st0
+      it "counts nothing yet: the miss is only recorded once it is accepted" $ do
+        tallies st `shouldBe` (0, 0, 0)
+        progressOf (sid 1) st `shouldBe` Tui.initProgress kanjiSubj
+      it "clears what was typed" $
+        typed st `shouldBe` ""
+
+    describe "accepting the miss" $ do
+      let st = acceptMiss (answerWith "moon" st0)
+      it "counts it against the item, on the question that was missed" $
+        progressOf (sid 1) st `shouldBe` Tui.Progress False True False 1 0
+      it "counts one wrong answer" $
+        tallies st `shouldBe` (0, 1, 0)
+      it "brings the question back a few places later" $
+        upcoming st `shouldBe`
+          [(sid 2, Tui.QMeaning), (sid 1, Tui.QReading), (sid 1, Tui.QMeaning), (sid 3, Tui.QMeaning)]
+      it "says it was requeued" $
+        standing st `shouldBe` Saying "requeued"
+      it "counts a reading miss as a reading miss" $
+        progressOf (sid 1) (acceptMiss (answerWith "ka" (quizOf 2 [kR, rM])))
+          `shouldBe` Tui.Progress False True False 0 1
+
+    describe "overriding a wrong answer" $ do
+      let st = override (answerWith "moon" st0)
+      it "counts the question as answered, with no miss" $
+        progressOf (sid 1) st `shouldBe` Tui.Progress True True False 0 0
+      it "counts it as correct and as overridden" $
+        tallies st `shouldBe` (1, 0, 1)
+      it "moves on" $ do
+        standing st `shouldBe` Saying "override"
+        upcoming st `shouldBe` drop 1 (upcoming st0)
+
+    describe "putting a question off" $ do
+      let st = defer st0
+      it "brings it back later without counting anything" $ do
+        upcoming st `shouldBe`
+          [(sid 2, Tui.QMeaning), (sid 1, Tui.QReading), (sid 1, Tui.QMeaning), (sid 3, Tui.QMeaning)]
+        tallies st `shouldBe` (0, 0, 0)
+        progressOf (sid 1) st `shouldBe` Tui.initProgress kanjiSubj
+
+    describe "the last question" $ do
+      let one = quizOf 2 [rM]
+      it "ends the quiz when answered" $
+        standing (answerWith "one" one) `shouldBe` AllDone
+      it "ends the quiz when overridden" $
+        standing (override (answerWith "two" one)) `shouldBe` AllDone
+      it "does not end it when missed: it comes straight back" $ do
+        let st = acceptMiss (answerWith "two" one)
+        standing st `shouldBe` Saying "requeued"
+        upcoming st `shouldBe` [(sid 2, Tui.QMeaning)]
+      it "completes a one-question item" $
+        Tui.itemComplete (progressOf (sid 2) (answerWith "one" one)) `shouldBe` True
+
+    it "runs a whole item through to complete, misses included" $ do
+      -- The missed meaning comes back after the reading.
+      let st = answerWith "sun" . answerWith "nichi" . acceptMiss . answerWith "moon"
+                 $ quizOf 1 [kM, kR]
+      standing st `shouldBe` AllDone
+      progressOf (sid 1) st `shouldBe` Tui.Progress True True True 1 0
+      tallies st `shouldBe` (2, 1, 0)
+
+  describe "mkQuestions" $ do
+    let kinds = map Tui.qKind . Tui.mkQuestions
+    it "asks a kanji for meaning and reading" $
+      kinds kanjiSubj `shouldBe` [Tui.QMeaning, Tui.QReading]
+    it "asks a radical for its meaning only" $
+      kinds radicalSubj `shouldBe` [Tui.QMeaning]
+    it "asks vocabulary for meaning and reading" $
+      kinds vocabSubj `shouldBe` [Tui.QMeaning, Tui.QReading]
+    it "does not ask for a reading there is none of" $
+      kinds vocabSubj { Api.subjReadings = ["", "  "] } `shouldBe` [Tui.QMeaning]
+
+  describe "spaceOutSameSubject" $ do
+    let q n k = mkQ (kanjiSubj { Api.subjId = sid n }) k
+        ids   = map (\x -> (Api.subjId (Tui.qSubject x), Tui.qKind x))
+        adjacentPairs xs = [ () | (a, b) <- zip xs (drop 1 xs), fst a == fst b ]
+    it "separates an item's two questions when something can go between them" $ do
+      let out = Tui.spaceOutSameSubject [q 1 Tui.QMeaning, q 1 Tui.QReading, q 2 Tui.QMeaning]
+      ids out `shouldBe` [(sid 1, Tui.QMeaning), (sid 2, Tui.QMeaning), (sid 1, Tui.QReading)]
+    it "leaves an order alone that already keeps them apart" $ do
+      let qs = [q 1 Tui.QMeaning, q 2 Tui.QMeaning, q 1 Tui.QReading, q 2 Tui.QReading]
+      ids (Tui.spaceOutSameSubject qs) `shouldBe` ids qs
+    it "keeps them adjacent when there is nothing else left to ask" $ do
+      let qs = [q 1 Tui.QMeaning, q 1 Tui.QReading]
+      ids (Tui.spaceOutSameSubject qs) `shouldBe` ids qs
+    it "neither drops nor repeats a question" $ do
+      let qs = [q 1 Tui.QMeaning, q 1 Tui.QReading, q 2 Tui.QMeaning, q 2 Tui.QReading, q 3 Tui.QMeaning]
+          out = Tui.spaceOutSameSubject qs
+      length out `shouldBe` length qs
+      S.fromList (ids out) `shouldBe` S.fromList (ids qs)
+      adjacentPairs (ids out) `shouldBe` []
+
+  describe "applyAddedSynonyms" $ do
+    let st0 = (quizOf 2 [mkQ kanjiSubj Tui.QMeaning, mkQ radicalSubj Tui.QMeaning, mkQ kanjiSubj Tui.QReading])
+                { Tui.stAllSubjects = M.fromList [(sid 1, kanjiSubj), (sid 2, radicalSubj)] }
+        st  = Tui.applyAddedSynonyms (sid 1) ["daytime"] (Just (Api.StudyMaterialId 77)) st0
+        synonymsInQueue x = [ Api.subjUserSynonyms (Tui.qSubject q) | q <- Tui.stQueue x ]
+    it "makes every question still to come for that item accept the synonym" $
+      synonymsInQueue st `shouldBe` [["daytime"], [], ["daytime"]]
+    it "lets the synonym answer the question from then on" $
+      standing (answerWith "daytime" st) `shouldBe` Saying "✓"
+    it "did not accept it before" $
+      standing (answerWith "daytime" st0) `shouldBe` ShowingWrong "daytime" ["Sun", "Day"]
+    it "updates the subject shown in the info overlay too" $
+      fmap Api.subjUserSynonyms (M.lookup (sid 1) (Tui.stAllSubjects st)) `shouldBe` Just ["daytime"]
+    it "records the study material the synonym now lives in" $
+      fmap Api.subjStudyMaterialId (M.lookup (sid 1) (Tui.stAllSubjects st))
+        `shouldBe` Just (Just (Api.StudyMaterialId 77))
+    it "leaves other items alone" $
+      fmap Api.subjUserSynonyms (M.lookup (sid 2) (Tui.stAllSubjects st)) `shouldBe` Just []
+
+  describe "infoQuestion" $ do
+    let kM = mkQ kanjiSubj Tui.QMeaning
+        rM = mkQ radicalSubj Tui.QMeaning
+        st0 = quizOf 2 [kM, rM]
+    it "shows the question in front of you before anything was answered" $
+      Tui.infoQuestion st0 `shouldBe` Just kM
+    it "shows the one just answered, so its details can be looked up" $
+      Tui.infoQuestion (answerWith "sun" st0) `shouldBe` Just kM
+    it "switches to the new question once you start typing" $
+      Tui.infoQuestion (typing "o" (answerWith "sun" st0)) `shouldBe` Just rM
+    it "shows the question you got wrong while its answer is on screen" $
+      Tui.infoQuestion (answerWith "three" (answerWith "sun" st0)) `shouldBe` Just rM
 
   describe "requeueOnly" $ do
     let q0   = mkQ kanjiSubj Tui.QMeaning
