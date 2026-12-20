@@ -11,10 +11,13 @@
 # tts_command if you want others than the defaults):
 #   VOICEBOX_URL    where voicebox listens  (default http://127.0.0.1:17600,
 #                   the port its docker-compose.yml publishes)
-#   VOICEBOX_MODEL  engine                  (default kokoro; qwen also speaks
-#                   Japanese)
+#   VOICEBOX_MODEL  engine                  (default qwen_custom_voice, i.e.
+#                   Qwen3-TTS; kokoro is lighter but sounds flatter)
 #   VOICEBOX_VOICE  voice: a profile name or id, or a preset as
-#                   <engine>:<voice>        (default kokoro:jf_alpha)
+#                   <engine>:<voice>        (default
+#                   qwen_custom_voice:Ono_Anna, its Japanese voice; for
+#                   Kokoro: kokoro:jf_alpha, jf_gongitsune, jf_nezumi,
+#                   jf_tebukuro, jm_kumo)
 #
 #   minaosou-voicebox --voices   lists the voices the server offers
 #   minaosou-voicebox --models   lists the engines
@@ -23,13 +26,13 @@
 set -euo pipefail
 
 url="${VOICEBOX_URL:-http://127.0.0.1:17600}"
-model="${VOICEBOX_MODEL:-kokoro}"
-voice="${VOICEBOX_VOICE:-kokoro:jf_alpha}"
+model="${VOICEBOX_MODEL:-qwen_custom_voice}"
+voice="${VOICEBOX_VOICE:-qwen_custom_voice:Ono_Anna}"
 
 case "${1:-}" in
   --voices) curl -fsS "$url/v1/audio/voices" | jq .; exit 0 ;;
   --models) curl -fsS "$url/v1/models" | jq .; exit 0 ;;
-  -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   "") ;;
   *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
 esac
