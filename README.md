@@ -8,12 +8,12 @@ Run `minaosou` and it opens on Home:
 ┌──────────────────────────────── minaosou ────────────────────────────────┐
 │ yourname · level 46                                                      │
 │                                                                          │
-│ ▸ r  Reviews           14 due now   next: 2 at 15:07                     │
-│   l  Lessons           39 waiting                                        │
-│   p  Leech practice    12 leeches                                        │
-│   s  Schedule          the next 24 hours                                 │
-│   f  Forecast          your daily load at a lesson pace                  │
-│   c  Settings          batch sizes, audio, sending                       │
+│ ▸ r  Reviews         [ 30 ]  14 due now   next: 2 at 15:07               │
+│   l  Lessons         [  5 ]  39 waiting                                  │
+│   p  Leech practice  [ 30 ]  12 leeches                                  │
+│   s  Schedule                the next 24 hours                           │
+│   f  Forecast                your daily load at a lesson pace            │
+│   c  Settings                batch sizes, audio, sending                 │
 └──────────────────────────────────────────────────────────────────────────┘
   r=reviews  l=lessons  p=leech practice  s=review schedule  ?=all keys
 ```
@@ -237,6 +237,7 @@ Screens where nothing is typed use plain keys. `?` on any of them lists its keys
 |---|---|
 | `r` `l` `p` `s` `f` `c` | Open Reviews, Lessons, Leech practice, Schedule, Forecast, Settings (on Home) |
 | `↑` / `↓` / `j` / `k`, `Enter` | Choose an entry / a setting, and open or change it |
+| `0`–`9`, `Backspace`, `←` / `→` (Home) | Change the batch size of the chosen entry — the number in brackets — for this run; the config file is left as it is |
 | `←` / `→` (Forecast) | One lesson a day fewer / more; `0` goes back to your measured pace |
 | `d` (Settings) | Back to the default for the selected setting |
 | `Esc` / `q` | Back one level (quit on Home) |

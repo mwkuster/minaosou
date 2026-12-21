@@ -88,6 +88,7 @@ data Top = Top
   , tPending   :: Int           -- ^ the batch request the loading screen waits for
   , tHome      :: Loadable S.HomeCounts
   , tHomeSel   :: Int
+  , tBatch     :: S.BatchSizes  -- ^ batch sizes on Home, for this run
   , tSchedule  :: Loadable (UTCTime, Api.Summary)
   , tForecast  :: Loadable (Api.SrsSystem, ForecastCache.Cache)
   , tForecastProgress :: Text
@@ -118,6 +119,7 @@ runApp env start =
     let t0 = Top
           { tEnv = env, tWorker = worker, tChan = chan, tStack = [], tSession = Nothing
           , tNextId = 1, tPending = 0, tHome = NotLoaded, tHomeSel = 0
+          , tBatch = S.batchSizes (Study.envSettings env) (Study.lessonBatchSize env)
           , tSchedule = NotLoaded, tForecast = NotLoaded, tForecastProgress = ""
           , tPace = Nothing, tSettings = S.settingsForm cfg
           , tClock = now, tSync = SW.emptySnapshot, tHelp = False, tFarewell = Nothing }
@@ -191,12 +193,15 @@ startActivity :: Study.Activity -> EventM Tui.Name Top ()
 startActivity act = do
   t <- get
   let req = tNextId t
-  put t { tNextId = req + 1, tPending = req }
+      batch = S.stopTyping (tBatch t)
+      -- Home's batch size for this activity, for this round only.
+      env = Study.withSettings (S.applyBatch act batch (Study.envSettings (tEnv t))) (tEnv t)
+  put t { tNextId = req + 1, tPending = req, tBatch = batch }
   push (LoadingScreen act)
   t' <- get
   background t' $
     BatchReady req act . either (Left . T.pack . shortErr) Right
-      <$> trySync (Study.prepare (tEnv t') (tWorker t') act)
+      <$> trySync (Study.prepare env (tWorker t') act)
 
 -- | The batch is ready: start its session on top of the loading screen's
 -- place.
@@ -329,10 +334,18 @@ handleHome ev = case ev of
   V.EvKey (V.KChar 'k') [] -> move (-1)
   V.EvKey V.KDown []       -> move 1
   V.EvKey (V.KChar 'j') [] -> move 1
+  V.EvKey (V.KChar c) [] | c >= '0', c <= '9' -> batch (\e -> S.typeBatchDigit e c)
+  V.EvKey V.KBS []         -> batch S.eraseBatchDigit
+  V.EvKey V.KLeft []       -> batch (S.stepBatch (-1))
+  V.EvKey V.KRight []      -> batch (S.stepBatch 1)
   _ | isBack ev            -> halt
   _                        -> pure ()
   where
-    move d = modify $ \t -> t { tHomeSel = max 0 (min (length S.homeEntries - 1) (tHomeSel t + d)) }
+    move d = modify $ \t -> t { tHomeSel = max 0 (min (length S.homeEntries - 1) (tHomeSel t + d))
+                              , tBatch = S.stopTyping (tBatch t) }
+    batch f = do
+      t <- get
+      put t { tBatch = f (S.homeEntries !! tHomeSel t) (tBatch t) }
     open e = do
       modify $ \t -> t { tHomeSel = fromEnum e }
       case e of
@@ -437,12 +450,15 @@ handleSettings ev = do
         Left err -> setForm sf { S.sfMessage = Just ("could not save: " <> T.pack err) }
         Right () -> do
           cfg <- liftIO Config.loadConfig
-          modify $ \t -> t
-            { tSettings = sf { S.sfMessage = Just "saved" }
-            , tEnv = Study.withSettings
-                       (Study.reviewSettings cfg (Cli.StudyOpts Nothing Nothing False))
-                       (tEnv t)
-            }
+          modify $ \t ->
+            let env' = Study.withSettings
+                         (Study.reviewSettings cfg (Cli.StudyOpts Nothing Nothing False))
+                         (tEnv t)
+            in t { tSettings = sf { S.sfMessage = Just "saved" }
+                 , tEnv = env'
+                 -- Home's sizes start again from the new settings.
+                 , tBatch = S.batchSizes (Study.envSettings env') (Study.lessonBatchSize env')
+                 }
 
 --------------------------------------------------------------------------------
 -- Drawing
@@ -527,11 +543,12 @@ drawHome t = vBox $
     entry i e =
       let selected = i == tHomeSel t
           marker   = if selected then "▸ " else "  "
-          label    = T.justifyLeft 18 ' ' (entryName e)
+          label    = T.justifyLeft 16 ' ' (entryName e)
           line     = hBox
             [ str marker
             , withAttr (attrName "ok") (str [S.entryKey e])
             , txt ("  " <> label)
+            , batchField e
             , withAttr (attrName "hint") (txt (entryDetail e))
             ]
       in if selected then withAttr (attrName "header") line else line
@@ -552,6 +569,13 @@ drawHome t = vBox $
       (S.ESettings, _)      -> "batch sizes, audio, sending"
       _                     -> ""
     hhmm at = T.pack (formatTime defaultTimeLocale "%H:%M" (utcToLocalTime (Study.envTZ (tEnv t)) at))
+    -- The batch size, in a box: what the next round of this entry takes.
+    batchField e = case S.batchOf e (tBatch t) of
+      Nothing -> txt (T.replicate 8 " ")
+      Just n  ->
+        let typing = S.bsTyping (tBatch t) == Just e
+            shown  = T.justifyRight 3 ' ' (S.batchShown e n) <> (if typing then "▏" else " ")
+        in hBox [ str "[", withAttr (attrName (if typing then "input" else "header")) (txt shown), str "]  " ]
 
 drawSchedule :: Top -> Widget Tui.Name
 drawSchedule t = case tSchedule t of

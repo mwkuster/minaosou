@@ -30,6 +30,7 @@ module Study
   , submitTally
   , submitSummary
   , chooseLessons
+  , lessonBatchSize
   , fmtSub
   , fmtLeechPractice
   , fmtStart

@@ -18,6 +18,17 @@ module App.State
   , entryKey
   , homeCounts
 
+    -- * Batch sizes on Home
+  , BatchSizes(..)
+  , batchSizes
+  , batchOf
+  , batchShown
+  , typeBatchDigit
+  , eraseBatchDigit
+  , stepBatch
+  , stopTyping
+  , applyBatch
+
     -- * Forecast
   , stepPace
 
@@ -128,6 +139,96 @@ homeCounts now summary leeches = HomeCounts
   , hcLessons     = length (Api.summaryLessons summary)
   , hcLeeches     = leeches
   }
+
+--------------------------------------------------------------------------------
+-- Batch sizes on Home
+--
+-- How many items the next round of reviews, lessons or leech practice
+-- takes. Filled in from the settings, and changed on Home for the run --
+-- the config file is not touched; that is what Settings is for.
+--------------------------------------------------------------------------------
+
+data BatchSizes = BatchSizes
+  { bsReviews  :: Int        -- ^ 0 = all that are due
+  , bsLessons  :: Int
+  , bsPractice :: Int        -- ^ 0 = all tracked leeches
+  , bsTyping   :: Maybe HomeEntry
+    -- ^ The entry whose number is being typed. The first digit replaces
+    -- what was there; the following ones are appended.
+  } deriving (Show, Eq)
+
+-- | The sizes the settings give. @lessons@ is the one the run would use
+-- (the config's, or else the one set on WaniKani).
+batchSizes :: Study.Settings -> Int -> BatchSizes
+batchSizes settings lessons = BatchSizes
+  { bsReviews  = fromAll (Study.sBatchSize settings)
+  , bsLessons  = lessons
+  , bsPractice = fromAll (Study.sBatchSize settings)
+  , bsTyping   = Nothing
+  }
+  where fromAll n = if n == maxBound then 0 else n
+
+-- | The size an entry has, if it has one.
+batchOf :: HomeEntry -> BatchSizes -> Maybe Int
+batchOf e bs = case e of
+  EReviews  -> Just (bsReviews bs)
+  ELessons  -> Just (bsLessons bs)
+  EPractice -> Just (bsPractice bs)
+  _         -> Nothing
+
+-- | As Home shows it: 0 is "all" where it means that.
+batchShown :: HomeEntry -> Int -> Text
+batchShown e n
+  | n == 0, e /= ELessons = "all"
+  | otherwise             = T.pack (show n)
+
+-- | The smallest size an entry takes: a lesson batch of nothing is not a
+-- lesson, while 0 reviews or practice items means all of them.
+minBatch :: HomeEntry -> Int
+minBatch ELessons = 1
+minBatch _        = 0
+
+setBatch :: HomeEntry -> Int -> BatchSizes -> BatchSizes
+setBatch e n bs = case e of
+  EReviews  -> bs { bsReviews = n }
+  ELessons  -> bs { bsLessons = n }
+  EPractice -> bs { bsPractice = n }
+  _         -> bs
+
+-- | A digit typed on Home for the selected entry.
+typeBatchDigit :: HomeEntry -> Char -> BatchSizes -> BatchSizes
+typeBatchDigit e c bs = case batchOf e bs of
+  Nothing -> bs
+  Just old
+    | c < '0' || c > '9' -> bs
+    | otherwise ->
+        let d   = fromEnum c - fromEnum '0'
+            new = if bsTyping bs == Just e then min 999 (old * 10 + d) else d
+        in (setBatch e new bs) { bsTyping = Just e }
+
+eraseBatchDigit :: HomeEntry -> BatchSizes -> BatchSizes
+eraseBatchDigit e bs = case batchOf e bs of
+  Nothing  -> bs
+  Just old -> (setBatch e (old `div` 10) bs) { bsTyping = Just e }
+
+-- | One more or one fewer.
+stepBatch :: Int -> HomeEntry -> BatchSizes -> BatchSizes
+stepBatch delta e bs = case batchOf e bs of
+  Nothing  -> bs
+  Just old -> (setBatch e (min 999 (max (minBatch e) (old + delta))) bs) { bsTyping = Nothing }
+
+-- | Typing is over (the selection moved, or the round is being started); a
+-- lesson size typed down to nothing becomes one.
+stopTyping :: BatchSizes -> BatchSizes
+stopTyping bs = bs { bsTyping = Nothing, bsLessons = max 1 (bsLessons bs) }
+
+-- | The settings for a round of this activity, with Home's size for it.
+applyBatch :: Study.Activity -> BatchSizes -> Study.Settings -> Study.Settings
+applyBatch act bs settings = case act of
+  Study.ReviewsActivity  -> settings { Study.sBatchSize = toAll (bsReviews bs) }
+  Study.LessonsActivity  -> settings { Study.sLessonBatch = Just (max 1 (bsLessons bs)) }
+  Study.PracticeActivity -> settings { Study.sBatchSize = toAll (bsPractice bs) }
+  where toAll n = if n <= 0 then maxBound else n
 
 --------------------------------------------------------------------------------
 -- Forecast
@@ -276,7 +377,10 @@ keysFor k = case k of
   KHome ->
     [ ("r", "reviews"), ("l", "lessons"), ("p", "leech practice")
     , ("s", "review schedule"), ("f", "forecast"), ("c", "settings")
-    , ("↑↓ / j k, Enter", "choose an entry"), ("q / Esc", "quit") ]
+    , ("↑↓ / j k, Enter", "choose an entry")
+    , ("0-9, Backspace", "type the batch size of the chosen entry, for this run")
+    , ("← →", "batch size one less / one more")
+    , ("q / Esc", "quit") ]
   KLoading  -> [ ("Esc", "back") ]
   KNotice   -> [ ("Enter / Esc", "back") ]
   KSchedule -> [ ("r", "refresh"), ("↑↓ / j k", "scroll"), ("Esc / q", "back") ]

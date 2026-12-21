@@ -8,7 +8,9 @@ import Test.Hspec
 
 import qualified Api
 import qualified App.State as S
+import qualified Cli
 import qualified Config
+import qualified Study
 import qualified Data.Text as T
 
 import Data.Time (UTCTime(..), addUTCTime, fromGregorian, secondsToDiffTime)
@@ -46,6 +48,40 @@ spec = describe "App" $ do
         S.hcLeeches c `shouldBe` 4
       it "has no next reviews when none are scheduled" $
         S.hcNextReviews (S.homeCounts t0 summary { Api.summaryReviews = [bucket 0 [1]] } 0) `shouldBe` Nothing
+
+  describe "batch sizes on Home" $ do
+    let settings = (Study.reviewSettings (Config.parseConfig "batch_size=30\n") (Cli.StudyOpts Nothing Nothing False))
+        bs0 = S.batchSizes settings 5
+        typed :: S.HomeEntry -> String -> S.BatchSizes
+        typed e cs = foldl (flip (S.typeBatchDigit e)) bs0 cs
+    it "starts from the settings" $
+      map (`S.batchOf` bs0) [S.EReviews, S.ELessons, S.EPractice, S.ESchedule]
+        `shouldBe` [Just 30, Just 5, Just 30, Nothing]
+    it "shows a review batch of all that are due as \"all\"" $ do
+      let allDue = S.batchSizes settings { Study.sBatchSize = maxBound } 5
+      S.batchOf S.EReviews allDue `shouldBe` Just 0
+      S.batchShown S.EReviews 0 `shouldBe` "all"
+    it "replaces the number with the first digit typed, then appends" $ do
+      S.batchOf S.EReviews (typed S.EReviews "1") `shouldBe` Just 1
+      S.batchOf S.EReviews (typed S.EReviews "15") `shouldBe` Just 15
+    it "starts afresh once typing has stopped" $
+      S.batchOf S.EReviews (S.typeBatchDigit S.EReviews (head "8") (S.stopTyping (typed S.EReviews "15")))
+        `shouldBe` Just 8
+    it "only changes the entry it is typed on" $
+      S.batchOf S.ELessons (typed S.EReviews "12") `shouldBe` Just 5
+    it "steps by one, never below one lesson or below \"all\"" $ do
+      S.batchOf S.ELessons (S.stepBatch 1 S.ELessons bs0) `shouldBe` Just 6
+      S.batchOf S.ELessons (iterate (S.stepBatch (-1) S.ELessons) bs0 !! 10) `shouldBe` Just 1
+      S.batchOf S.EReviews (iterate (S.stepBatch (-1) S.EReviews) bs0 !! 40) `shouldBe` Just 0
+    it "turns a lesson size typed down to nothing into one" $
+      S.batchOf S.ELessons (S.stopTyping (S.eraseBatchDigit S.ELessons bs0)) `shouldBe` Just 1
+    it "gives the round its size, and leaves the settings otherwise alone" $ do
+      let bs = typed S.ELessons "3"
+      Study.sLessonBatch (S.applyBatch Study.LessonsActivity bs settings) `shouldBe` Just 3
+      Study.sBatchSize (S.applyBatch Study.LessonsActivity bs settings) `shouldBe` 30
+      Study.sBatchSize (S.applyBatch Study.ReviewsActivity (typed S.EReviews "0") settings) `shouldBe` maxBound
+    it "does nothing for an entry without a size" $
+      S.typeBatchDigit S.ESchedule '7' bs0 `shouldBe` bs0
 
   describe "the Forecast screen's pace" $ do
     it "steps up from the measured pace, rounded" $
