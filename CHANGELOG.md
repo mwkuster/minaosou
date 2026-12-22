@@ -1,6 +1,6 @@
 # Revision history for minaosou
 
-## Unreleased
+## 2.0.1 -- 2026-12-22
 
 * On quitting, minaosou now waits until the outbox file shows that a review or lesson went through, not only until it did. In rare cases a confirmed item could stay in the file and be sent again on the next run (where WaniKani turned it away as already recorded).
 
