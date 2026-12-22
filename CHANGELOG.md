@@ -1,5 +1,9 @@
 # Revision history for minaosou
 
+## Unreleased
+
+* On quitting, minaosou now waits until the outbox file shows that a review or lesson went through, not only until it did. In rare cases a confirmed item could stay in the file and be sent again on the next run (where WaniKani turned it away as already recorded).
+
 ## 2.0.0 -- 2026-12-22
 
 The two big additions are lessons and a home screen; reviews, lessons, leech practice, the schedule, the forecast and your settings are now all reachable from one place.

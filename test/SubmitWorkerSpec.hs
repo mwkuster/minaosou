@@ -539,6 +539,19 @@ spec = describe "SubmitWorker" $ do
         snQueued s `shouldBe` 0
         diskIds f >>= (`shouldBe` [])
 
+    -- Regression: the last confirmed entry leaves the queue a moment before
+    -- the file is rewritten. drain returned in between, so a program exiting
+    -- right after it could leave a delivered review in the file.
+    it "waits for the file as well as for the queue" $ do
+      f <- newFake
+      let slowDisk = (depsFor f)
+            { dPersist = \prs -> threadDelay 100000 >> dPersist (depsFor f) prs }
+      withWorker slowDisk [] $ \w -> do
+        enqueue w [review 1]
+        s <- drain w 5
+        snQueued s `shouldBe` 0
+        diskIds f >>= (`shouldBe` [])
+
     it "does not wait on a link that is down" $ do
       f <- newFake
       atomically (writeTVar (fReply f) (always (Fail offlineErr)))

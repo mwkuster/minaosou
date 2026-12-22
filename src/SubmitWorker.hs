@@ -197,6 +197,11 @@ data Worker = Worker
   , wSent     :: TVar Int
   , wResumeAt :: TVar (Maybe UTCTime)
   , wDiskErr  :: TVar (Maybe String)
+  , wUnsaved  :: TVar Bool
+    -- ^ Entries have left the in-memory outbox and the file does not show it
+    -- yet. 'drain' waits for this as well as for the queue: the program must
+    -- not exit between the two, or a confirmed entry stays in the file and is
+    -- sent again next run.
   , wDiskLock :: MVar ()
     -- ^ Serialises writes of the outbox file, each of which writes the
     -- outbox as it is at that moment -- so the last write always wins with
@@ -295,6 +300,7 @@ withWorker deps initial act = do
          <*> newTVarIO 0
          <*> newTVarIO Nothing
          <*> newTVarIO Nothing
+         <*> newTVarIO False
          <*> newMVar ()
   bracket (forkIO (dispatcher w)) killThread (const (act w))
 
@@ -525,6 +531,7 @@ runWave w wave = do
         Halt _ -> pure ()
     -- The limiter's hold is over once requests are coming back.
     writeTVar (wResumeAt w) Nothing
+    when changed (writeTVar (wUnsaved w) True)
 
   case (halts, holds) of
     (e : _, _) -> atomically (writeTVar (wLink w) (Halted e))
@@ -534,7 +541,9 @@ runWave w wave = do
   -- Acknowledged entries leave the file only now, after the fact: dying
   -- between the request and this write resends something WaniKani already
   -- has, which it turns away, rather than losing something it does not.
-  when changed (persist w)
+  when changed $ do
+    persist w
+    atomically (writeTVar (wUnsaved w) False)
 
 --------------------------------------------------------------------------------
 -- Waiting
@@ -561,12 +570,14 @@ awaitSettled w keys onSettled = go 0
 
 -- | Give the worker up to this many seconds to empty the outbox, for the
 -- moment before the program exits. Returns early once nothing more can be
--- expected -- the outbox is empty, or the link is down.
+-- expected -- the outbox is empty, or the link is down -- and the file says
+-- so too.
 drain :: Worker -> Double -> IO Snapshot
 drain w secs = do
   timeout <- timerAfter secs
   atomically $ do
     s     <- snapshotSTM w
     fired <- readTVar timeout
-    unless (fired || snQueued s == 0 || snLink s /= Online) retry
+    unsaved <- readTVar (wUnsaved w)
+    unless (fired || (not unsaved && (snQueued s == 0 || snLink s /= Online))) retry
     pure s
