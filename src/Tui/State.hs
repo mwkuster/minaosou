@@ -631,20 +631,28 @@ initSession cfg sd start queue = AppState
   , stSyncLines     = M.empty
   }
 
--- | What reading aloud can do on the card on screen.
+-- | What reading aloud can do on the screen as it is: the Examples section of
+-- a lesson card, or the all-info overlay (Ctrl-a) during a quiz.
 data ReadAloud
-  = NoReadAloud          -- ^ no @tts_command@, or nothing on this card to read
+  = NoReadAloud          -- ^ no @tts_command@, or nothing on screen to read
   | NeedsPlayer          -- ^ a command, but no @audio_player@ to hear it with
   | CanRead [Text]       -- ^ these sentences, by number from 1
   deriving (Show, Eq)
 
 readAloud :: AppState -> ReadAloud
-readAloud st = case (stTtsCommand st, stTeach st) of
-  (Just _, Just t)
-    | teachSection t == Examples
-    , sentences@(_ : _) <- map fst (Api.subjContextSentences (teachSubject t)) ->
-        if isJust (stAudioPlayer st) then CanRead (take 9 sentences) else NeedsPlayer
+readAloud st = case (stTtsCommand st, sentencesOnScreen st) of
+  (Just _, sentences@(_ : _)) ->
+    if isJust (stAudioPlayer st) then CanRead (take 9 sentences) else NeedsPlayer
   _ -> NoReadAloud
+
+-- | The example sentences shown right now, if any.
+sentencesOnScreen :: AppState -> [Text]
+sentencesOnScreen st = map fst $ case (stOverlay st, stTeach st) of
+  -- The overlay is about the question it shows ('infoQuestion').
+  (AllInfo, _) -> maybe [] (Api.subjContextSentences . qSubject) (infoQuestion st)
+  (NoOverlay, Just t)
+    | teachSection t == Examples -> Api.subjContextSentences (teachSubject t)
+  _ -> []
 
 -- | The sentence a number key asks for, if there is one to read.
 sentenceToRead :: Int -> AppState -> Maybe Text

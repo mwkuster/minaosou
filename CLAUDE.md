@@ -53,7 +53,7 @@ The package is a **library** (`src/`, everything but the entry point) plus a thi
 - **`Outbox.hs`** — The on-disk outbox (`pending_reviews.json`): entries with a kind (only reviews so far), read one entry at a time, and the timestamp rule for a retry.
 - **`Study.hs`** — What a session needs from outside the TUI: settings, `Env` (which also caches every subject fetched in the run), `prepare` for each `Activity` (fetching a batch into a `Prepared`), submitting, recording; shared by reviews, lessons and leech practice. What differs between reviews and lessons when handing over is a `Flow` (outbox kind, entry builder, wording, "is there more").
 - **`SubmitWorker.hs`** — Background delivery of reviews: outbox, retry/backoff, 422 handling. The only writer of the outbox. See "Review delivery" below.
-- **`Speech.hs`** — Reading example sentences aloud through the user's `tts_command` (text on stdin, audio on stdout), cached in `$XDG_CACHE_HOME/minaosou/speech/` under an FNV-1a key of command + text, played with `audio_player`. Off unless `tts_command` is set; `Tui.State.readAloud` decides what the card offers. `contrib/tts/voicebox.sh` is the reference command.
+- **`Speech.hs`** — Reading example sentences aloud through the user's `tts_command` (text on stdin, audio on stdout), cached in `$XDG_CACHE_HOME/minaosou/speech/` under an FNV-1a key of command + text, played with `audio_player`. Off unless `tts_command` is set; `Tui.State.readAloud` (via `sentencesOnScreen`: the lesson card's Examples section, or the all-info overlay's item) decides what can be read, and `Tui.Draw.sentencesSection` draws the sentences the same way in both places. `contrib/tts/voicebox.sh` is the reference command.
 - **`Romaji.hs`** — Romaji→hiragana converter (longest-match-first lookup table). Handles consonant doubling, palatalized sounds, etc. Used by `Tui.normReading`.
 - **`Tui.hs`** — `brick`-based interactive study session; `runStudyTui :: StudyConfig -> SessionData -> SessionIO -> IO SessionOutcome`. The state and all its logic are in `Tui.State` (pure, tested), key handling in `Tui.Event`, rendering in `Tui.Draw`. See "Session state" below.
 
@@ -61,7 +61,7 @@ The package is a **library** (`src/`, everything but the entry point) plus a thi
 - `Enter` — submit answer
 - `Ctrl-o` — override as correct
 - `Ctrl-r` — requeue question later (no penalty)
-- `Ctrl-a` — show all info overlay (level, SRS stage, components, meanings, readings, mnemonics; for kanji subjects also lists vocabulary that uses the kanji and visually similar kanji; for vocab subjects also shows the readings and radical composition of each component kanji); ↑↓/j/k to scroll, Ctrl-a/Esc/Enter to close
+- `Ctrl-a` — show all info overlay (level, SRS stage, components, meanings, readings, mnemonics; for kanji subjects also lists vocabulary that uses the kanji and visually similar kanji; for vocab subjects also shows the readings and radical composition of each component kanji, and ends with the example sentences, read aloud with 1–9 when `tts_command` is set); ↑↓/j/k to scroll, Ctrl-a/Esc/Enter to close
 - `Ctrl-u` — show user info overlay (username, level, profile URL)
 - `Ctrl-v` — show review schedule overlay (next 24h); ↑↓/j/k to scroll, Ctrl-v/Esc to close
 - `Ctrl-p` — play pronunciation audio (vocabulary, requires `audio_player` in config)

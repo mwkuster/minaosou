@@ -387,11 +387,17 @@ drawAllInfo q st =
           ++ readingsLine subj
           ++ mnemonicSection "Meaning mnemonic" (Api.subjMeaningMnemonic subj)
           ++ mnemonicSection "Reading mnemonic" (Api.subjReadingMnemonic subj)
+          ++ examples
+          ++ [ padTop (Pad 1) (withAttr (attrName "bad") (wideTxtWrap e)) | Just e <- [stError st] ]
+          ++ [ padTop (Pad 1) (withAttr (attrName "ok") (wideTxtWrap n)) | Just n <- [stNotice st] ]
           ++ [ padTop (Pad 1) $
-                 hintBox ["Ctrl-a/Esc/Enter=close", "↑↓/j/k=scroll"] ]
+                 hintBox (["Ctrl-a/Esc/Enter=close", "↑↓/j/k=scroll"] ++ readAloudHint st) ]
   where
     subj      = qSubject q
     subjects  = stAllSubjects st
+    examples  = case Api.subjContextSentences subj of
+      [] -> []
+      _  -> [ str "", withAttr (attrName "hint") (str "Examples:") ] ++ sentencesSection st subj
     coreLabel = fromMaybe "?" (Api.subjChars subj)
     tagLabel  = " · " <> subjTypeLabel (Api.subjType subj)
 
@@ -527,8 +533,7 @@ drawTeachCard t st =
           , padTop (Pad 1) $ hintBox $
               [ "→/Enter=next", "←=back", "n=next item", "b=previous item" ]
               ++ [ "p=play audio" | not (null (Api.subjAudioUrls subj)), stAudioPlayer st /= Nothing ]
-              ++ [ (if length ss == 1 then "1" else "1-" <> T.pack (show (length ss))) <> "=read aloud"
-                 | CanRead ss <- [readAloud st] ]
+              ++ readAloudHint st
               ++ [ "↑↓=scroll", "Esc=back" ]
           ]
   where
@@ -560,19 +565,31 @@ drawTeachCard t st =
         ++ mnemonicSection "Hint" (Api.subjReadingHint subj)
       Examples
         | Api.subjType subj == Api.Kanji -> usedInSection subjects subj
-        | otherwise ->
-            concat
-              -- The number in a column of its own, so that both the sentence
-              -- and its translation wrap underneath the text, not the number.
-              [ [ hBox [ withAttr (attrName "ok") (txt (number i))
-                       , vBox [ wideTxtWrap ja, withAttr (attrName "hint") (wideTxtWrap en) ] ]
-                , str "" ]
-              | (i, (ja, en)) <- zip [1 :: Int ..] (Api.subjContextSentences subj) ]
-            ++ [ withAttr (attrName "warn") (str "Set audio_player to hear these read aloud.")
-               | NeedsPlayer <- [readAloud st] ]
-      where
-        reading = case readAloud st of { CanRead _ -> True; _ -> False }
-        number i = if reading && i <= 9 then T.pack (show i) <> "  " else ""
+        | otherwise -> sentencesSection st subj
+
+-- | A subject's example sentences, each with its translation underneath, and
+-- numbered when they can be read aloud. Shared by the lesson card and the
+-- all-info overlay, so the two look the same.
+sentencesSection :: AppState -> Api.Subject -> [Widget Name]
+sentencesSection st subj =
+  concat
+    -- The number in a column of its own, so that both the sentence and its
+    -- translation wrap underneath the text, not the number.
+    [ [ hBox [ withAttr (attrName "ok") (txt (number i))
+             , vBox [ wideTxtWrap ja, withAttr (attrName "hint") (wideTxtWrap en) ] ]
+      , str "" ]
+    | (i, (ja, en)) <- zip [1 :: Int ..] (Api.subjContextSentences subj) ]
+  ++ [ withAttr (attrName "warn") (str "Set audio_player to hear these read aloud.")
+     | NeedsPlayer <- [readAloud st] ]
+  where
+    reading = case readAloud st of { CanRead _ -> True; _ -> False }
+    number i = if reading && i <= 9 then T.pack (show i) <> "  " else ""
+
+-- | The hint for reading aloud, when there is something to read.
+readAloudHint :: AppState -> [Text]
+readAloudHint st =
+  [ (if length ss == 1 then "1" else "1-" <> T.pack (show (length ss))) <> "=read aloud"
+  | CanRead ss <- [readAloud st] ]
 
 sectionName :: Section -> String
 sectionName Composition = "Composition"

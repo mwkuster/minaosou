@@ -72,7 +72,7 @@ handleEvent env (VtyEvent ev) = do
   -- this event ends, so it has to be read before the handler runs.
   let onScreen = Api.subjId <$> onScreenSubject st
   if stOverlay st /= NoOverlay
-    then handleOverlay ev
+    then handleOverlay env ev
     else do
       if | Just t <- stTeach st -> handleTeaching env t ev
          | quizDone (stQuiz st) ->
@@ -202,8 +202,8 @@ openReviewSchedule env = do
       modify $ \st -> st
         { stError = Just ("review schedule unavailable: " <> describe e) }
 
-handleOverlay :: V.Event -> EventM Name AppState ()
-handleOverlay ev =
+handleOverlay :: SessionEnv -> V.Event -> EventM Name AppState ()
+handleOverlay env ev =
   case ev of
     V.EvKey (V.KChar 'a') [V.MCtrl] -> close
     V.EvKey (V.KChar 'u') [V.MCtrl] -> close
@@ -214,9 +214,12 @@ handleOverlay ev =
     V.EvKey V.KDown []               -> scroll 1
     V.EvKey (V.KChar 'k') []         -> scroll (-1)
     V.EvKey (V.KChar 'j') []         -> scroll 1
+    -- No text is typed in an overlay, so the digits read the all-info
+    -- overlay's example sentences aloud.
+    V.EvKey (V.KChar c) [] | c >= '1', c <= '9' -> readSentence env (fromEnum c - fromEnum '0')
     _                                -> pure ()
   where
-    close = modify $ \st -> st { stOverlay = NoOverlay }
+    close = modify $ \st -> st { stOverlay = NoOverlay, stNotice = Nothing }
     closeIfAllInfo = do
       st <- get
       case stOverlay st of
@@ -250,7 +253,7 @@ handleTeaching env t ev =
     V.EvKey (V.KChar 'p') [] -> playTaught
     V.EvKey (V.KChar 'p') [V.MCtrl] -> playTaught
     V.EvKey (V.KChar 'u') []        -> modify $ \st -> st { stOverlay = UserInfo }
-    V.EvKey (V.KChar c) [] | c >= '1', c <= '9' -> readSentence (fromEnum c - fromEnum '0')
+    V.EvKey (V.KChar c) [] | c >= '1', c <= '9' -> readSentence env (fromEnum c - fromEnum '0')
     V.EvKey V.KUp []         -> vScrollBy (viewportScroll MainViewport) (-1)
     V.EvKey V.KDown []       -> vScrollBy (viewportScroll MainViewport) 1
     V.EvKey (V.KChar 'k') [] -> vScrollBy (viewportScroll MainViewport) (-1)
@@ -267,15 +270,20 @@ handleTeaching env t ev =
     playTaught = do
       st <- get
       liftIO $ playAudio (stAudioPlayer st) (teachSubject t)
-    -- The first time, the engine may take a while: say so, and do it off
-    -- the event thread. After that the recording comes from the cache.
-    readSentence n = do
-      st <- get
-      case (sentenceToRead n st, stTtsCommand st, stAudioPlayer st) of
-        (Just sentence, Just command, Just player) -> do
-          put st { stNotice = Just "reading aloud…", stError = Nothing }
-          background env SpeechDone (Speech.speak player command sentence)
-        _ -> pure ()
+
+
+-- | Read the n-th example sentence on screen aloud, if there is one and a
+-- @tts_command@ to read it with. The first time, the engine may take a
+-- while: say so, and do it off the event thread. After that the recording
+-- comes from the cache.
+readSentence :: SessionEnv -> Int -> EventM Name AppState ()
+readSentence env n = do
+  st <- get
+  case (sentenceToRead n st, stTtsCommand st, stAudioPlayer st) of
+    (Just sentence, Just command, Just player) -> do
+      put st { stNotice = Just "reading aloud…", stError = Nothing }
+      background env SpeechDone (Speech.speak player command sentence)
+    _ -> pure ()
 
 -- | Settle the question on screen in the given way.
 resolveCurrent :: Resolution -> EventM Name AppState ()

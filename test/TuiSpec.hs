@@ -671,6 +671,27 @@ spec = do
     it "is not there once the quiz has begun" $
       Tui.readAloud (Tui.finishTeaching withBoth) `shouldBe` Tui.NoReadAloud
 
+  describe "reading sentences aloud from the all-info overlay" $ do
+    let vocab = vocabSubj { Api.subjContextSentences = [("学校へ行く。", "I go to school.")] }
+        reviewing = Tui.initSession config0 { Tui.scTtsCommand = Just "say-it", Tui.scAudioPlayer = Just "mpv" }
+                      data0 { Tui.sdSubjects = [vocab, kanjiSubj] } start0
+                      [mkQ vocab Tui.QMeaning, mkQ kanjiSubj Tui.QMeaning]
+        overlay st = st { Tui.stOverlay = Tui.AllInfo }
+    it "offers the sentences of the item the overlay shows" $
+      Tui.readAloud (overlay reviewing) `shouldBe` Tui.CanRead ["学校へ行く。"]
+    it "is not there with the overlay closed" $
+      Tui.readAloud reviewing `shouldBe` Tui.NoReadAloud
+    -- Right after an answer the overlay shows the item just answered, so
+    -- its sentences can still be heard.
+    it "follows the overlay to the item just answered" $
+      Tui.sentenceToRead 1 (overlay (answerWith "school" reviewing)) `shouldBe` Just "学校へ行く。"
+    it "has nothing to read for an item without sentences" $
+      Tui.readAloud (overlay (typing "x" (answerWith "school" reviewing))) `shouldBe` Tui.NoReadAloud
+    it "is not there without a command" $
+      Tui.readAloud (overlay reviewing { Tui.stTtsCommand = Nothing }) `shouldBe` Tui.NoReadAloud
+    it "is not offered from the other overlays" $
+      Tui.readAloud reviewing { Tui.stOverlay = Tui.ReviewSchedule } `shouldBe` Tui.NoReadAloud
+
   describe "a lesson session" $ do
     let lessons = config0 { Tui.scKind = Tui.Lessons }
         sd      = data0 { Tui.sdSubjects = [radicalSubj, kanjiSubj] }

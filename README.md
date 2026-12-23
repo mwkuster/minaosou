@@ -291,6 +291,7 @@ In a session, `Esc` goes back to Home (or ends the program, when the session was
 | `↑` / `k` | Scroll up |
 | `↓` / `j` | Scroll down |
 | `Ctrl-a` / `Ctrl-u` / `Ctrl-v` / `Esc` | Close overlay |
+| `1`–`9` | Read an example sentence aloud (all-info overlay of a vocabulary item, with `tts_command` set) |
 
 ### Done screen
 
