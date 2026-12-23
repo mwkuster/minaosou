@@ -74,6 +74,43 @@ both are Apache-2.0-licensed.
 5. Set it in minaosou: `tts_command=~/bin/minaosou-voicebox` in the config,
    or under Settings ("Read sentences aloud with").
 
+## On a Mac
+
+Two ways, both with `audio_player=afplay` (built in; mpv from Homebrew works
+too).
+
+**macOS's own voices** -- nothing to install, instant, offline:
+
+```bash
+install -m 755 contrib/tts/macos-say.sh ~/bin/minaosou-say
+minaosou-say --voices                    # the Japanese voices installed
+printf '学校へ行く。' | minaosou-say > /tmp/t.aiff && afplay /tmp/t.aiff
+```
+
+```
+tts_command=~/bin/minaosou-say
+audio_player=afplay
+```
+
+It speaks with Kyoko by default; `SAY_VOICE=Otoya` (in front of the command
+in `tts_command`) gives the male voice. More natural voices can be downloaded
+in System Settings → Accessibility → Spoken Content → System Voice → Manage
+Voices; `SAY_RATE` sets the speed in words per minute.
+
+**voicebox's macOS app** -- the same engines as above (Qwen3-TTS with
+`Ono_Anna`), run through Apple's MLX on Apple Silicon. Install the app from
+the voicebox releases, download Qwen CustomVoice in it, and use the same
+script with the app's address, which is 17493 rather than Docker's 17600:
+
+```
+tts_command=VOICEBOX_URL=http://127.0.0.1:17493 ~/bin/minaosou-voicebox
+audio_player=afplay
+```
+
+The script needs `jq` (`brew install jq` if `jq` is not found).
+
+`test-tts.sh` works on macOS as on Linux.
+
 ## Writing your own
 
 A `tts_command` reads UTF-8 text on standard input, writes audio in any

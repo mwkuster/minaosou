@@ -13,6 +13,9 @@
 #
 # When tts_command is the voicebox script, it also checks that voicebox is
 # up and which device it runs on.
+#
+# Runs on Linux and macOS (only POSIX tools, plus perl for the timing, which
+# macOS ships).
 set -uo pipefail
 
 config="${XDG_CONFIG_HOME:-$HOME/.config}/minaosou/config"
@@ -40,6 +43,10 @@ setting() {
     | sed -E "s/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//"
 }
 
+# Milliseconds since the epoch. Not `date +%s%N`: BSD date, on macOS, has
+# no %N.
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000'; }
+
 tts="$(setting tts_command)"
 player="$(setting audio_player)"
 
@@ -57,7 +64,10 @@ fi
 
 # voicebox: is it up, and on which device?
 if [[ "$tts" == *voicebox* ]]; then
-  url="${VOICEBOX_URL:-http://127.0.0.1:17600}"
+  # The address the command will use: one set in front of it in tts_command
+  # (as on a Mac, where the voicebox app listens on 17493), else the Docker one.
+  url="$(printf '%s' "$tts" | grep -o 'VOICEBOX_URL=[^ ]*' | tail -n 1 | cut -d= -f2-)"
+  url="${url:-${VOICEBOX_URL:-http://127.0.0.1:17600}}"
   if curl -fsS -o /dev/null --max-time 5 "$url/v1/models"; then
     echo "voicebox:     up at $url"
   else
@@ -78,10 +88,10 @@ n=0
 for sentence in "${sentences[@]}"; do
   n=$((n + 1))
   out="$tmp/$n.audio"
-  start=$(date +%s%N)
+  start=$(now_ms)
   # Run it the way minaosou does: through the shell, text on stdin.
   if printf '%s' "$sentence" | sh -c "$tts" > "$out" 2> "$tmp/err"; then
-    ms=$(( ($(date +%s%N) - start) / 1000000 ))
+    ms=$(( $(now_ms) - start ))
     if [ ! -s "$out" ]; then
       echo "✗ $sentence"
       echo "    the command produced no audio" >&2
@@ -90,7 +100,7 @@ for sentence in "${sentences[@]}"; do
     fi
     kind="$(file -b "$out" | cut -d, -f1)"
     printf '✓ %s\n    %d.%01d s  %s, %s bytes\n' "$sentence" $((ms / 1000)) $((ms % 1000 / 100)) \
-      "$kind" "$(stat -c %s "$out")"
+      "$kind" "$(wc -c < "$out" | tr -d ' ')"
     if [ "$play" = 1 ]; then
       # shellcheck disable=SC2086  # audio_player is a command line, split on purpose
       $player "$out" || echo "    audio_player failed" >&2

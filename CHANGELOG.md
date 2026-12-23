@@ -1,5 +1,9 @@
 # Revision history for minaosou
 
+## Unreleased
+
+* **Read-aloud on a Mac.** `contrib/tts/macos-say.sh` is a `tts_command` that uses macOS's own Japanese voices (Kyoko, Otoya, or any you download), with nothing to install; `contrib/tts/README.md` also covers voicebox's macOS app. `test-tts.sh` now runs on macOS too.
+
 ## 2.0.1 -- 2026-12-22
 
 * On quitting, minaosou now waits until the outbox file shows that a review or lesson went through, not only until it did. In rare cases a confirmed item could stay in the file and be sent again on the next run (where WaniKani turned it away as already recorded).
