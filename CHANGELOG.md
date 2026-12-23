@@ -1,6 +1,6 @@
 # Revision history for minaosou
 
-## Unreleased
+## 2.1.0 -- 2026-12-23
 
 * **Example sentences in the all-info overlay.** `Ctrl-a` on a vocabulary item now ends with its example sentences and their translations, as on the lesson card, and with `tts_command` set, `1`–`9` reads one aloud -- in reviews and leech practice too.
 * **Read-aloud on a Mac.** `contrib/tts/macos-say.sh` is a `tts_command` that uses macOS's own Japanese voices (Kyoko, Otoya, or any you download), with nothing to install; `contrib/tts/README.md` also covers voicebox's macOS app. `test-tts.sh` now runs on macOS too.
