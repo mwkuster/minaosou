@@ -1,5 +1,14 @@
 # Revision history for minaosou
 
+## Unreleased
+
+* Leaving a leech practice round with `Esc` while it was still loading no longer skips that round for the rest of the run. Home also no longer answers "No leeches to practise" right after such an `Esc`, or after a full pass through the leeches: practice starts again from the list as it then stands.
+* `Ctrl-v` in a session opens the review schedule at once and fetches it in the background. It used to hold the whole screen still until WaniKani answered or the retries ran out.
+* On the Forecast screen, `←`/`→` step from the pace the report shows, also when that is the assumed 10 lessons a day (no lessons started in the last 30 days); they used to jump to 2.
+* `r` on the Schedule and Forecast screens no longer starts a second fetch while one is under way.
+* The review schedule is one table in `minaosou reviews`, on the Schedule screen and in the `Ctrl-v` overlay. The Schedule screen now shows the date rather than the weekday, and the header lines up with its columns.
+* Fetching a batch asks for the subjects it refers to in two requests instead of up to four.
+
 ## 2.1.0 -- 2026-12-23
 
 * **Example sentences in the all-info overlay.** `Ctrl-a` on a vocabulary item now ends with its example sentences and their translations, as on the lesson card, and with `tts_command` set, `1`–`9` reads one aloud -- in reviews and leech practice too.

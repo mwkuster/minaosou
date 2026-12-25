@@ -54,6 +54,7 @@ library
       , JsonStore
       , Outbox
       , Romaji
+      , Schedule
       , Speech
       , Srs
       , Study

@@ -24,7 +24,9 @@ import System.Directory
   ( createDirectoryIfMissing, doesFileExist, getTemporaryDirectory
   , removeDirectoryRecursive )
 import System.FilePath ((</>))
+import Data.Time.LocalTime (hoursToTimeZone, utc)
 import qualified Romaji
+import qualified Schedule
 import qualified Speech
 import qualified TuiSpec
 import qualified AppSpec
@@ -54,6 +56,7 @@ main = hspec $ do
   utilSpec
   jsonStoreSpec
   speechSpec
+  scheduleSpec
 
   describe "groupDigits" $ do
     it "leaves a short number alone" $ Util.groupDigits 42 `shouldBe` "42"
@@ -1032,6 +1035,30 @@ withTempDir act = do
     (createDirectoryIfMissing True dir >> pure dir)
     removeDirectoryRecursive
     act
+
+-- The schedule's table is drawn once, for `minaosou reviews`, the Schedule
+-- screen and a session's Ctrl-v overlay alike.
+scheduleSpec :: Spec
+scheduleSpec = describe "Schedule" $ do
+  let now     = UTCTime (fromGregorian 2026 12 25) (secondsToDiffTime (13 * 3600 + 20 * 60))
+      at mins = addUTCTime (fromIntegral (mins * 60 :: Int)) now
+      bucket mins ids = Api.ReviewBucket (at mins) (map Api.SubjectId ids)
+      summary = Api.Summary
+        { Api.summaryReviews = [bucket (-30) [1, 2], bucket 50 [3], bucket 110 [4, 5, 6]]
+        , Api.summaryLessons = [] }
+      rows = Schedule.scheduleRows utc now summary
+  it "has a row for each of the next 24 hours" $
+    length rows `shouldBe` 24
+  it "says what each hour adds and how many are open by then" $
+    take 3 rows `shouldBe`
+      [ "2026-12-25 13:00        2     2"
+      , "2026-12-25 14:00        1     3"
+      , "2026-12-25 15:00        3     6" ]
+  it "puts its numbers under the header's columns" $ do
+    let column name = T.length (fst (T.breakOn name (T.pack Schedule.scheduleHeader))) + T.length name
+    map (\c -> take 1 (drop (column c - 1) (head rows))) ["New", "Open"] `shouldBe` ["2", "2"]
+  it "shows the hours in local time" $
+    take 16 (head (Schedule.scheduleRows (hoursToTimeZone 9) now summary)) `shouldBe` "2026-12-25 22:00"
 
 speechSpec :: Spec
 speechSpec = describe "Speech" $ do

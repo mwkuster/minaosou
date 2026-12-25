@@ -20,6 +20,7 @@ module Tui.State
   , isPractice
   , isLessons
   , deliversAsCompleted
+  , detailsHeading
   , SyncHooks(..)
   , noSync
   , SessionIO(..)
@@ -62,6 +63,8 @@ module Tui.State
   , currentQuestion
   , infoQuestion
   , overlayViewport
+  , openSchedule
+  , applyScheduleDone
   , submitResult
   , wasSubmitted
   , hasNextBatch
@@ -140,6 +143,7 @@ module Tui.State
 import qualified Api
 import qualified Romaji
 import qualified SubmitWorker as SW
+import Util (Loadable(..), isLoading)
 
 import Control.Exception (SomeException)
 import Data.List (intercalate)
@@ -472,6 +476,14 @@ deliversAsCompleted k = k == Reviews AsCompleted || k == Lessons
 isLessons :: SessionKind -> Bool
 isLessons = (== Lessons)
 
+-- | The line above the Done screen's per-item results: what became of the
+-- batch, in this kind of session's words.
+detailsHeading :: SessionKind -> String
+detailsHeading k = case k of
+  LeechPractice -> "--- practice recorded ---"
+  Lessons       -> "--- started on WaniKani ---"
+  Reviews _     -> "--- submitted ---"
+
 -- | The TUI's connection to the background review delivery ('SubmitWorker'),
 -- as plain functions so the TUI does not need to know there is a worker.
 data SyncHooks = SyncHooks
@@ -524,10 +536,10 @@ data SessionExit
   | QuitApp    -- ^ Ctrl-q: out of the program altogether
   deriving (Show, Eq)
 
--- | What a session comes back with.
-data SessionOutcome = SessionOutcome
-  { soExit        :: SessionExit
-  , soWrongCounts :: Maybe [(Api.SubjectId, Int, Int)]
+-- | What a session leaves behind to be recorded. How it was left is not
+-- part of this: whoever runs the session reads that from 'stLeave'.
+newtype SessionOutcome = SessionOutcome
+  { soWrongCounts :: Maybe [(Api.SubjectId, Int, Int)]
     -- ^ See 'recordableWrongCounts'.
   } deriving (Show, Eq)
 
@@ -548,6 +560,8 @@ data AppEvent
   | SynonymDone (Either SomeException Api.StudyMaterial)
   | Tick UTCTime                 -- ^ one-second clock tick for the session timer
   | SpeechDone (Either SomeException ())  -- ^ a sentence was read aloud, or could not be
+  | ScheduleDone (Either SomeException (UTCTime, Api.Summary))
+    -- ^ the review schedule asked for with Ctrl-v, or why there is none
   | SubmitStepped SubmitStep     -- ^ progress of the submission in flight
 
 data AppState = AppState
@@ -572,10 +586,10 @@ data AppState = AppState
   , stOverlay       :: Overlay                         -- active info overlay
   , stUser          :: Api.User
   , stTZ            :: TimeZone
-  , stSchedule      :: Maybe (UTCTime, Api.Summary)
+  , stSchedule      :: Loadable (UTCTime, Api.Summary)
     -- ^ The review schedule and when it was fetched. Fetched when its
-    -- overlay is opened, not before: a session used to start by asking for
-    -- one it would replace before ever showing it.
+    -- overlay is opened, not before, and in the background: the overlay
+    -- says that it is waiting, and why if nothing came.
   , stSessionStart  :: UTCTime                         -- when this study session began
   , stClock         :: UTCTime                         -- wall clock, advanced by 'Tick'
   , stSessionEnd    :: Maybe UTCTime
@@ -620,7 +634,7 @@ initSession cfg sd start queue = AppState
   , stOverlay       = NoOverlay
   , stUser          = sdUser sd
   , stTZ            = sdTZ sd
-  , stSchedule      = Nothing
+  , stSchedule      = NotLoaded
   , stSessionStart  = start
   , stClock         = start
   , stSessionEnd    = Nothing
@@ -672,7 +686,7 @@ onScreenSubject st = case stTeach st of
   Nothing -> qSubject <$> currentQuestion st
 
 sessionOutcome :: AppState -> SessionOutcome
-sessionOutcome st = SessionOutcome (fromMaybe Back (stLeave st)) (recordableWrongCounts st)
+sessionOutcome = SessionOutcome . recordableWrongCounts
 
 --------------------------------------------------------------------------------
 -- Session logic
@@ -796,6 +810,19 @@ applySynonymDone (Left err) st =
          _                            -> stQuiz st
      , stError = Just ("synonym add failed: " <> err)
      }
+
+-- | Ctrl-v: the schedule overlay opens at once and says it is fetching.
+-- The second value is whether a fetch has to be started -- not when one is
+-- already under way (the overlay was closed and opened again meanwhile).
+openSchedule :: AppState -> (AppState, Bool)
+openSchedule st
+  | isLoading (stSchedule st) = (st { stOverlay = ReviewSchedule }, False)
+  | otherwise = (st { stOverlay = ReviewSchedule, stSchedule = Loading "" }, True)
+
+-- | The schedule arrived, or did not. It is kept either way and shown by
+-- the overlay if that is still open; a closed overlay stays closed.
+applyScheduleDone :: Either Text (UTCTime, Api.Summary) -> AppState -> AppState
+applyScheduleDone result st = st { stSchedule = either LoadFailed Loaded result }
 
 -- | The scrollable viewport belonging to an overlay, if it has one.
 -- 'NoOverlay' has none -- expressed as 'Nothing' rather than as an

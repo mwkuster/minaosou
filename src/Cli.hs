@@ -2,6 +2,7 @@ module Cli
   ( Options(..)
   , Command(..)
   , StudyOpts(..)
+  , noStudyOpts
   , LeechesOpts(..)
   , LessonsOpts(..)
   , ForecastOpts(..)
@@ -17,6 +18,10 @@ data StudyOpts = StudyOpts
   , studyRequeueAfter :: Maybe Int
   , studySubmitAsYouGo :: Bool
   } deriving (Show, Eq)
+
+-- | Nothing asked for on the command line: the config file decides.
+noStudyOpts :: StudyOpts
+noStudyOpts = StudyOpts Nothing Nothing False
 
 newtype LessonsOpts = LessonsOpts
   { lessonsCount :: Maybe Int

@@ -7,8 +7,9 @@ import qualified Config
 import qualified Forecast
 import qualified ForecastCache
 import qualified History
+import qualified Schedule
 import qualified Study
-import Util (groupDigits, padRightWidth, strPadLeft, strPadRight)
+import Util (padRightWidth, strPadLeft)
 
 import Control.Applicative ((<|>))
 import System.Environment (lookupEnv)
@@ -55,23 +56,9 @@ main = do
       tz  <- getCurrentTimeZone
       summary <- Api.getSummary t
 
-      putStrLn "Hour (local)           New  Open"
+      putStrLn Schedule.scheduleHeader
       putStrLn "---------------------------------"
-
-      let rows = Api.reviewsPerHourNext24 now summary
-          fmtHour utc =
-            let lt = utcToLocalTime tz utc
-            in formatTime defaultTimeLocale "%F %H:00" lt
-
-      mapM_
-        (\(hStart, newN, openN) ->
-          putStrLn
-            ( strPadRight 20 (fmtHour hStart) <> "  "
-           <> strPadLeft 3 (show newN) <> "  "
-           <> strPadLeft 4 (show openN)
-            )
-        )
-        rows
+      mapM_ putStrLn (Schedule.scheduleRows tz now summary)
 
     Cli.Leeches leechOpts -> do
       t <- requireToken
@@ -90,7 +77,7 @@ main = do
 
     Cli.Home -> do
       t <- requireToken
-      env <- Study.newEnv t (Study.reviewSettings cfg (Cli.StudyOpts Nothing Nothing False))
+      env <- Study.newEnv t (Study.homeSettings cfg)
       App.runApp env App.StartHome
 
     Cli.Study studyOpts -> do
@@ -140,10 +127,7 @@ runForecast t opts = do
       , Forecast.fpBudget  = Cli.forecastReviewsPerDay opts
       }
     progress incremental what n = do
-      hPutStr stderr $
-        "\r" <> (if incremental then "Checking your " else "Reading your ")
-        <> what <> "… " <> groupDigits n
-        <> (if incremental then " changed" else " records") <> "   "
+      hPutStr stderr ("\r" <> Forecast.progressText incremental what n <> "   ")
       hFlush stderr
 
 fmtLeechRow :: TimeZone -> M.Map Api.SubjectId Api.Subject -> History.LeechEntry -> String

@@ -5,12 +5,14 @@ module Tui.Draw
   , theMap
   , wideTxtWrap
   , hintBox
+  , scheduleBody
   ) where
 
 import qualified Api
+import qualified Schedule
 import qualified SubmitWorker as SW
 import Tui.State
-import Util (strPadLeft, strPadRight, wrapTextWidth)
+import Util (Loadable(..), strPadRight, wrapTextWidth)
 
 import Brick
 import qualified Brick.Widgets.Border as B
@@ -25,8 +27,7 @@ import Data.Maybe (mapMaybe, fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.List (intercalate, sortOn, elemIndex)
-import Data.Time (NominalDiffTime, utcToLocalTime)
-import Data.Time.Format (defaultTimeLocale, formatTime)
+import Data.Time (NominalDiffTime, TimeZone, UTCTime)
 
 theMap :: AttrMap
 theMap = attrMap V.defAttr
@@ -139,11 +140,7 @@ drawMain st
                 detailWidgets =
                   case shownDetails st of
                     [] -> []
-                    ds -> padTop (Pad 1) (withAttr (attrName "hint")
-                            (str (case stKind st of
-                                     LeechPractice -> "--- practice recorded ---"
-                                     Lessons       -> "--- started on WaniKani ---"
-                                     _             -> "--- submitted ---")))
+                    ds -> padTop (Pad 1) (withAttr (attrName "hint") (str (detailsHeading (stKind st))))
                         : map drawSubmitDetail ds
                 bannerWidgets =
                   [ padTop (Pad 1) (wideTxtWrap msg) | Just msg <- [submitBanner st] ]
@@ -158,14 +155,8 @@ drawMain st
                                    SW.Online      -> Nothing]
                   ]
                 unsent = SW.snQueued (stSync st) + SW.snRefused (stSync st) > 0
-                errorWidgets =
-                  [ padTop (Pad 1) (withAttr (attrName "bad") (wideTxtWrap msg))
-                  | msg <- [ e | Failed e <- [stSubmit st] ] ++ maybe [] pure (stError st)
-                  ]
-                noticeWidgets =
-                  case stNotice st of
-                    Just msg -> [padTop (Pad 1) (withAttr (attrName "ok") (wideTxtWrap msg))]
-                    Nothing  -> []
+                failedWidgets =
+                  [ padTop (Pad 1) (withAttr (attrName "bad") (wideTxtWrap e)) | Failed e <- [stSubmit st] ]
                 breakdownWidgets = drawBreakdown st
                 hintLine =
                   case stSubmit st of
@@ -199,8 +190,8 @@ drawMain st
                 ++ detailWidgets
                 ++ bannerWidgets
                 ++ syncWidgets
-                ++ errorWidgets
-                ++ noticeWidgets
+                ++ failedWidgets
+                ++ drawMessages st
                 ++ [ padTop (Pad 1) hintLine ]
                  )
 
@@ -223,25 +214,19 @@ drawMain st
             , padTop (Pad 1) $
                 drawMode st q
             ]
-            ++ ( case stError st of
-                   Just msg ->
-                     [ padTop (Pad 1)
-                         (withAttr (attrName "bad") (wideTxtWrap msg))
-                     ]
-                   Nothing -> []
-               )
-            ++ ( case stNotice st of
-                   Just msg ->
-                     [ padTop (Pad 1)
-                         (withAttr (attrName "ok") (wideTxtWrap msg))
-                     ]
-                   Nothing -> []
-               )
+            ++ drawMessages st
             ++
             [ padTop (Pad 1) $
                 withAttr (attrName "hint") $
                   normalHintWidget q st
             ]
+
+-- | What the session has to say for the moment: an error, a notice. Every
+-- view of a session shows them the same way, underneath its own content.
+drawMessages :: AppState -> [Widget Name]
+drawMessages st =
+     [ padTop (Pad 1) (withAttr (attrName "bad") (wideTxtWrap e)) | Just e <- [stError st] ]
+  ++ [ padTop (Pad 1) (withAttr (attrName "ok") (wideTxtWrap n)) | Just n <- [stNotice st] ]
 
 drawMode :: AppState -> Q -> Widget Name
 drawMode st q =
@@ -388,8 +373,7 @@ drawAllInfo q st =
           ++ mnemonicSection "Meaning mnemonic" (Api.subjMeaningMnemonic subj)
           ++ mnemonicSection "Reading mnemonic" (Api.subjReadingMnemonic subj)
           ++ examples
-          ++ [ padTop (Pad 1) (withAttr (attrName "bad") (wideTxtWrap e)) | Just e <- [stError st] ]
-          ++ [ padTop (Pad 1) (withAttr (attrName "ok") (wideTxtWrap n)) | Just n <- [stNotice st] ]
+          ++ drawMessages st
           ++ [ padTop (Pad 1) $
                  hintBox (["Ctrl-a/Esc/Enter=close", "↑↓/j/k=scroll"] ++ readAloudHint st) ]
   where
@@ -528,8 +512,7 @@ drawTeachCard t st =
               ]
           , padTop (Pad 1) tabs
           , padTop (Pad 1) (vBox body)
-          , vBox ( [ padTop (Pad 1) (withAttr (attrName "bad") (wideTxtWrap e)) | Just e <- [stError st] ]
-                ++ [ padTop (Pad 1) (withAttr (attrName "ok") (wideTxtWrap n)) | Just n <- [stNotice st] ] )
+          , vBox (drawMessages st)
           , padTop (Pad 1) $ hintBox $
               [ "→/Enter=next", "←=back", "n=next item", "b=previous item" ]
               ++ [ "p=play audio" | not (null (Api.subjAudioUrls subj)), stAudioPlayer st /= Nothing ]
@@ -612,28 +595,26 @@ drawUserInfo st =
 
 drawReviewSchedule :: AppState -> Widget Name
 drawReviewSchedule st =
-  -- The overlay is only opened once the schedule has been fetched; with
-  -- nothing fetched there is nothing to list.
-  let (rows, nowAvail) = case stSchedule st of
-        Just (at, summary) -> (Api.reviewsPerHourNext24 at summary, Api.reviewsAvailableNow at summary)
-        Nothing            -> ([], 0)
-      fmtHour utc =
-        formatTime defaultTimeLocale "%F %H:00" (utcToLocalTime (stTZ st) utc)
-  in B.borderWithLabel (str "Review Schedule") $
-       viewport ReviewViewport Vertical $
-         padAll 1 $
-           vBox $
-             [ withAttr (attrName "header") $
-                 str ("Available now: " <> show nowAvail)
-             , padTop (Pad 1) $
-                 withAttr (attrName "hint") $ str "Hour (local)            New   Open"
-             ] ++
-             map (\(hStart, newN, openN) ->
-               str ( strPadRight 24 (fmtHour hStart)
-                  <> strPadLeft 3 (show newN) <> "  "
-                  <> strPadLeft 4 (show openN) )
-             ) rows ++
-             [ padTop (Pad 1) $ hintBox ["Ctrl-v/Esc=close", "↑↓/j/k=scroll"] ]
+  B.borderWithLabel (str "Review Schedule") $
+    viewport ReviewViewport Vertical $
+      padAll 1 $
+        vBox
+          [ scheduleBody (stTZ st) (stSchedule st)
+          , padTop (Pad 1) $ hintBox ["Ctrl-v/Esc=close", "↑↓/j/k=scroll"]
+          ]
+
+-- | The review schedule, or where fetching it stands. The same in a
+-- session's overlay and on the application's Schedule screen.
+scheduleBody :: TimeZone -> Loadable (UTCTime, Api.Summary) -> Widget n
+scheduleBody tz schedule = case schedule of
+  Loaded (at, summary) -> vBox $
+    [ withAttr (attrName "header") $
+        str ("Available now: " <> show (Api.reviewsAvailableNow at summary))
+    , padTop (Pad 1) $ withAttr (attrName "hint") $ str Schedule.scheduleHeader
+    ] ++ map str (Schedule.scheduleRows tz at summary)
+  Loading _    -> str "Fetching the schedule…"
+  LoadFailed e -> withAttr (attrName "bad") (wideTxtWrap ("Could not fetch the schedule: " <> e))
+  NotLoaded    -> str " "
 
 -- | Session-end breakdown: for each reviewed subject, whether it was
 -- answered with zero mistakes ("clean") or missed at least once, grouped by

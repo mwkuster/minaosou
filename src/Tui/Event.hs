@@ -7,6 +7,7 @@ module Tui.Event
   , handleEvent
   , shuffle
   , autoplayIfNeeded
+  , verticalStep
   ) where
 
 import qualified Api
@@ -20,12 +21,12 @@ import qualified Graphics.Vty as V
 import Control.Concurrent (forkIO)
 import Control.Exception (SomeException, try)
 import Control.Monad (unless, void, when)
+import Data.Char (digitToInt)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (first)
 import Data.Time (getCurrentTime)
 import qualified Data.Set as S
 import qualified Data.Text as T
-import System.Process (spawnProcess)
 import System.Random (randomRIO)
 
 -- | What the handlers need besides the state: the session's actions, and
@@ -57,6 +58,8 @@ handleEvent _ (AppEvent (SpeechDone result)) =
   modify $ \st -> case result of
     Right () -> st { stNotice = Nothing }
     Left e   -> st { stNotice = Nothing, stError = Just ("read-aloud failed: " <> describe e) }
+handleEvent _ (AppEvent (ScheduleDone result)) =
+  modify (applyScheduleDone (first describe result))
 handleEvent _ (AppEvent (SubmitStepped step)) =
   modify (applySubmitProgress step)
 -- The clock tick doubles as the moment to look at how the background
@@ -185,22 +188,31 @@ autoplayIfNeeded = do
       liftIO $ playAudio (stAudioPlayer st) (qSubject q)
     _ -> pure ()
 
--- | Fetch the review schedule and open its overlay. On network error, leave
--- the overlay closed and surface the error in stError instead of letting
--- the exception bubble out and crash the TUI.
+-- | Open the review schedule's overlay and fetch the schedule for it, off
+-- the event thread like everything else that waits on the network: this
+-- used to block the whole screen for as long as the request and its retries
+-- took. The overlay shows what comes back ('applyScheduleDone').
 openReviewSchedule :: SessionEnv -> EventM Name AppState ()
 openReviewSchedule env = do
-  result <- liftIO (try (sioRefreshSummary (envIO env)))
-  case result of
-    Right fetched ->
-      modify $ \st -> st
-        { stOverlay  = ReviewSchedule
-        , stSchedule = Just fetched
-        , stError    = Nothing
-        }
-    Left (e :: SomeException) ->
-      modify $ \st -> st
-        { stError = Just ("review schedule unavailable: " <> describe e) }
+  (st, fetch) <- openSchedule <$> get
+  put st
+  when fetch $ background env ScheduleDone (sioRefreshSummary (envIO env))
+
+-- | ↑/k and ↓/j as a step of one line or one entry, up or down. For screens
+-- where nothing is typed; where text is, only the arrows are free.
+verticalStep :: V.Event -> Maybe Int
+verticalStep ev = case ev of
+  V.EvKey V.KUp []         -> Just (-1)
+  V.EvKey (V.KChar 'k') [] -> Just (-1)
+  V.EvKey V.KDown []       -> Just 1
+  V.EvKey (V.KChar 'j') [] -> Just 1
+  _                        -> Nothing
+
+-- | The digits 1 to 9, which read the example sentence of that number aloud
+-- wherever sentences are shown and nothing is typed.
+sentenceKey :: V.Event -> Maybe Int
+sentenceKey (V.EvKey (V.KChar c) []) | c >= '1', c <= '9' = Just (digitToInt c)
+sentenceKey _ = Nothing
 
 handleOverlay :: SessionEnv -> V.Event -> EventM Name AppState ()
 handleOverlay env ev =
@@ -210,14 +222,11 @@ handleOverlay env ev =
     V.EvKey (V.KChar 'v') [V.MCtrl] -> close
     V.EvKey V.KEsc []                -> close
     V.EvKey V.KEnter []              -> closeIfAllInfo
-    V.EvKey V.KUp []                 -> scroll (-1)
-    V.EvKey V.KDown []               -> scroll 1
-    V.EvKey (V.KChar 'k') []         -> scroll (-1)
-    V.EvKey (V.KChar 'j') []         -> scroll 1
-    -- No text is typed in an overlay, so the digits read the all-info
-    -- overlay's example sentences aloud.
-    V.EvKey (V.KChar c) [] | c >= '1', c <= '9' -> readSentence env (fromEnum c - fromEnum '0')
-    _                                -> pure ()
+    _ | Just d <- verticalStep ev    -> scroll d
+      -- No text is typed in an overlay, so the digits read the all-info
+      -- overlay's example sentences aloud.
+      | Just n <- sentenceKey ev     -> readSentence env n
+      | otherwise                    -> pure ()
   where
     close = modify $ \st -> st { stOverlay = NoOverlay, stNotice = Nothing }
     closeIfAllInfo = do
@@ -253,15 +262,12 @@ handleTeaching env t ev =
     V.EvKey (V.KChar 'p') [] -> playTaught
     V.EvKey (V.KChar 'p') [V.MCtrl] -> playTaught
     V.EvKey (V.KChar 'u') []        -> modify $ \st -> st { stOverlay = UserInfo }
-    V.EvKey (V.KChar c) [] | c >= '1', c <= '9' -> readSentence env (fromEnum c - fromEnum '0')
-    V.EvKey V.KUp []         -> vScrollBy (viewportScroll MainViewport) (-1)
-    V.EvKey V.KDown []       -> vScrollBy (viewportScroll MainViewport) 1
-    V.EvKey (V.KChar 'k') [] -> vScrollBy (viewportScroll MainViewport) (-1)
-    V.EvKey (V.KChar 'j') [] -> vScrollBy (viewportScroll MainViewport) 1
     V.EvKey (V.KChar 'q') [] -> leaveSession
     V.EvKey (V.KChar 'q') [V.MCtrl] -> quitApp
     V.EvKey V.KEsc []        -> leaveSession
-    _                        -> pure ()
+    _ | Just n <- sentenceKey ev  -> readSentence env n
+      | Just d <- verticalStep ev -> vScrollBy (viewportScroll MainViewport) d
+      | otherwise                 -> pure ()
   where
     setTeach t' = modify $ \st -> st { stTeach = Just t' }
     forward = maybe startQuiz setTeach (teachForward t) >> resetMainScroll
@@ -432,11 +438,8 @@ handleDone env ev =
     V.EvKey (V.KChar 'n') [V.MCtrl] -> do
       st <- get
       when (hasNextBatch st) leaveForNextBatch
-    V.EvKey V.KUp []         -> vScrollBy (viewportScroll DoneViewport) (-1)
-    V.EvKey V.KDown []       -> vScrollBy (viewportScroll DoneViewport) 1
-    V.EvKey (V.KChar 'k') [] -> vScrollBy (viewportScroll DoneViewport) (-1)
-    V.EvKey (V.KChar 'j') [] -> vScrollBy (viewportScroll DoneViewport) 1
-    _                               -> pure ()
+    _ | Just d <- verticalStep ev -> vScrollBy (viewportScroll DoneViewport) d
+      | otherwise                 -> pure ()
 
 handleNormal :: SessionEnv -> V.Event -> EventM Name AppState ()
 handleNormal env ev =
@@ -476,11 +479,7 @@ playAudio (Just cmd) subj =
     [] -> pure ()
     urls -> do
       i <- randomRIO (0, length urls - 1)
-      let url         = urls !! i
-          (exe, args) = case words cmd of
-                          []     -> ("mpv", [])
-                          (w:ws) -> (w, ws)
-      void $ spawnProcess exe (args ++ [T.unpack url])
+      Speech.playWith cmd (T.unpack (urls !! i))
 
 shuffle :: [a] -> IO [a]
 shuffle xs = go xs []

@@ -1,20 +1,24 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
--- | Running study sessions: reviews that WaniKani asked for, and practice on
--- tracked leeches.
+-- | What a study session needs from outside the TUI: reviews that WaniKani
+-- asked for, the lessons it has waiting, and practice on tracked leeches.
 --
--- This is what happens around the TUI -- fetching a batch, starting a
--- session on it, submitting it, recording what came of it, going round
--- again. It used to be one closure inside @main@, with leech practice a
--- copy of it written alongside. The two now share everything that is the
--- same ('Env', 'loadBatch', the session's data and settings) and differ
--- only in where a batch comes from and what its answers lead to.
+-- 'prepare' fetches a batch of an 'Activity' and returns it as a
+-- 'Prepared': what the session shows, what it can do (submit, add a
+-- synonym, look at the delivery), and what to record once it has been
+-- left. The three activities share everything that is the same ('Env',
+-- 'loadBatch', the session's data and settings) and differ only in where a
+-- batch comes from and what its answers lead to.
 module Study
   ( -- * Settings
     Settings(..)
   , reviewSettings
+  , homeSettings
   , practiceSettings
   , lessonSettings
+  , allItems
+  , batchLimit
+  , batchWritten
 
     -- * Running
   , Env(..)
@@ -31,6 +35,9 @@ module Study
   , submitSummary
   , chooseLessons
   , lessonBatchSize
+  , practiceRound
+  , afterPracticeRound
+  , referencedIds
   , fmtSub
   , fmtLeechPractice
   , fmtStart
@@ -53,7 +60,7 @@ import Control.Monad (forM_, when)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (intercalate, nub, sortOn)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Time (TimeZone, UTCTime, getCurrentTime, getCurrentTimeZone)
@@ -66,7 +73,7 @@ import System.IO (hFlush, hPutStrLn, stderr, stdout)
 -- | How sessions are to be run, with every default already applied.
 data Settings = Settings
   { sBatchSize     :: Int
-    -- ^ Items per batch; 'maxBound' for "all there are".
+    -- ^ Items per batch; 'allItems' for "all there are".
   , sRequeueAfter  :: Int
   , sAudioPlayer   :: Maybe String
   , sAudioAutoplay :: Bool
@@ -80,16 +87,22 @@ data Settings = Settings
 -- over the defaults.
 reviewSettings :: Config.MinaosouConfig -> Cli.StudyOpts -> Settings
 reviewSettings cfg opts = (practiceSettings cfg)
-  { sBatchSize    = batchLimit (Cli.studyBatchSize opts <|> Config.cfgBatchSize cfg)
+  { sBatchSize    = configuredBatch (Cli.studyBatchSize opts <|> Config.cfgBatchSize cfg)
   , sRequeueAfter = fromMaybe Config.defaultRequeueAfter
                       (Cli.studyRequeueAfter opts <|> Config.cfgRequeueAfter cfg)
   -- On unless the config file turns it off: since 2.0 each review goes out
   -- as its item is completed, which is what lets leaving a session part-way
   -- keep what was done.
-  , sDelivery     = if Cli.studySubmitAsYouGo opts || fromMaybe True (Config.cfgSubmitAsYouGo cfg)
+  , sDelivery     = if Cli.studySubmitAsYouGo opts
+                         || fromMaybe Config.defaultSubmitAsYouGo (Config.cfgSubmitAsYouGo cfg)
                       then Tui.AsCompleted
                       else Tui.AtEnd
   }
+
+-- | Settings for a run that starts on Home, where every activity can be
+-- chosen and there is no command line to overrule the config file.
+homeSettings :: Config.MinaosouConfig -> Settings
+homeSettings cfg = reviewSettings cfg Cli.noStudyOpts
 
 -- | Settings for @minaosou lessons@: the command line over the config file
 -- over the batch size set on WaniKani (applied when the batch is fetched).
@@ -101,20 +114,31 @@ lessonSettings cfg opts = (practiceSettings cfg)
 -- own: the config file over the defaults.
 practiceSettings :: Config.MinaosouConfig -> Settings
 practiceSettings cfg = Settings
-  { sBatchSize     = batchLimit (Config.cfgBatchSize cfg)
+  { sBatchSize     = configuredBatch (Config.cfgBatchSize cfg)
   , sRequeueAfter  = fromMaybe Config.defaultRequeueAfter (Config.cfgRequeueAfter cfg)
   , sAudioPlayer   = Config.cfgAudioPlayer cfg
-  , sAudioAutoplay = fromMaybe False (Config.cfgAudioAutoplay cfg)
+  , sAudioAutoplay = fromMaybe Config.defaultAudioAutoplay (Config.cfgAudioAutoplay cfg)
   , sDelivery      = Tui.AtEnd
   , sLessonBatch   = Config.cfgLessonBatchSize cfg
   , sTtsCommand    = Config.cfgTtsCommand cfg
   }
 
--- | A configured batch size of 0 means "all available".
-batchLimit :: Maybe Int -> Int
-batchLimit configured = case fromMaybe Config.defaultBatchSize configured of
-  0 -> maxBound
-  n -> n
+configuredBatch :: Maybe Int -> Int
+configuredBatch = batchLimit . fromMaybe Config.defaultBatchSize
+
+-- | "All there are", as a number of items to take.
+allItems :: Int
+allItems = maxBound
+
+-- | A batch size as people write it, where 0 means "all there are", as the
+-- number of items to take; and back. These two are the only places that
+-- know how "all" is spelled on either side.
+batchLimit :: Int -> Int
+batchLimit 0 = allItems
+batchLimit n = n
+
+batchWritten :: Int -> Int
+batchWritten n = if n == allItems then 0 else n
 
 --------------------------------------------------------------------------------
 -- Environment
@@ -234,11 +258,10 @@ loadBatch :: Env -> [Api.SubjectId] -> [Api.Assignment] -> IO Batch
 loadBatch env subjectIds assignments =
   subjectsFor env subjectIds >>= \subjects -> loadBatchOf env subjects assignments
 
--- | 'loadBatch' for subjects already fetched.
+-- | 'loadBatch' for subjects already fetched -- by 'subjectsFor', which is
+-- what gives them the user's synonyms.
 loadBatchOf :: Env -> [Api.Subject] -> [Api.Assignment] -> IO Batch
-loadBatchOf env fetched assignments = do
-  materials <- readIORef (envMaterials env)
-  let subjects = applyStudyMaterials materials fetched
+loadBatchOf env subjects assignments = do
   context   <- fetchSubjectContext env subjects
   history   <- History.loadHistory
   let subjToAsg = M.fromList [ (Api.asSubjectId a, a) | a <- assignments ]
@@ -609,26 +632,31 @@ chooseLessons n = take n . Api.lessonOrder
 -- than from what WaniKani says is due, and nothing is submitted: finishing
 -- a round only records it locally, so that a clean answer can let a leech
 -- drop off the list (see 'History.applyPracticeSession').
+--
+-- Preparing a round leaves the queue where it is. The queue only moves on
+-- when a round is finished ('afterPracticeRound'), so a round that was
+-- prepared and never shown -- Esc on the loading screen -- or shown and
+-- abandoned is simply the next round again.
 preparePractice :: Env -> IO (Maybe Prepared)
 preparePractice env = do
   queued <- readIORef (envPractice env)
-  remaining <- case queued of
+  queue <- case queued of
     Just ids -> pure ids
     Nothing  -> do
       history <- History.loadHistory
       pure (map History.leSubjectId
               (sortOn (negate . History.leechWeight) (M.elems (History.activeLeeches history))))
-  let (batchIds, restIds) = splitAt (sBatchSize (envSettings env)) remaining
-  writeIORef (envPractice env) (Just restIds)
+  let (batchIds, moreToCome) = practiceRound (sBatchSize (envSettings env)) queue
   if null batchIds
     then writeIORef (envPractice env) Nothing >> pure Nothing
     else do
+      writeIORef (envPractice env) (Just queue)
       assignments <- Api.getAssignmentsBySubjectIds (envToken env) batchIds
       batch <- loadBatch env batchIds assignments
       pure $ Just Prepared
         { pConfig = studyConfig env Tui.LeechPractice
         , pData   = sessionData env batch
-        , pIO     = practiceIO env batch (not (null restIds))
+        , pIO     = practiceIO env batch moreToCome
         , pFinish = \outcome -> do
             now <- getCurrentTime
             -- 'Nothing' means the practice round was abandoned before
@@ -637,10 +665,26 @@ preparePractice env = do
             forM_ (Tui.soWrongCounts outcome) $ \counts ->
               History.saveHistory
                 (History.applyPracticeSession now batchIds counts (bHistory batch))
-            -- An abandoned round comes back first next time.
-            when (Tui.soWrongCounts outcome == Nothing) $
-              modifyIORef' (envPractice env) (fmap (batchIds ++))
+            modifyIORef' (envPractice env)
+              (afterPracticeRound (isJust (Tui.soWrongCounts outcome)) batchIds)
         }
+
+-- | The next round from the queue of leeches still to practise: its items,
+-- and whether more follow it.
+practiceRound :: Int -> [Api.SubjectId] -> ([Api.SubjectId], Bool)
+practiceRound size queue = (batch, not (null rest))
+  where (batch, rest) = splitAt size queue
+
+-- | The queue once a round has been left. The items of a finished round
+-- leave it; an abandoned round stays at the front, to come back first. A
+-- queue with nothing left is forgotten, so that the next practice starts
+-- again from the leech history as it then stands.
+afterPracticeRound :: Bool -> [Api.SubjectId] -> Maybe [Api.SubjectId] -> Maybe [Api.SubjectId]
+afterPracticeRound finished batchIds queue
+  | not finished = queue
+  | otherwise    = case filter (`notElem` batchIds) <$> queue of
+      Just [] -> Nothing
+      rest    -> rest
 
 practiceIO :: Env -> Batch -> Bool -> Tui.SessionIO
 practiceIO env batch moreToCome = Tui.SessionIO
@@ -677,42 +721,40 @@ applyStudyMaterials sms = map patch
 -- build a lookup map covering both the batch itself and everything
 -- referenced from it. Used to render the Ctrl-a overlay and wrong-answer
 -- hints.
+--
+-- Two fetches at most: everything the batch names itself in one, and then
+-- the one level deeper that is only known once that has arrived.
 fetchSubjectContext :: Env -> [Api.Subject] -> IO (M.Map Api.SubjectId Api.Subject)
 fetchSubjectContext env subjects = do
-  let compIds = nub [ cid | s <- subjects, cid <- Api.subjComponentIds s ]
-  compSubjects <- subjectsFor env compIds
-  -- One level deeper: the radicals each component kanji is itself built
-  -- from, so the Ctrl-a overlay can show a vocabulary's component kanji
-  -- together with their radical composition. Ids already covered by the
-  -- batch or the fetch above are dropped, so this is a small extra request
-  -- (radicals repeat heavily across kanji).
-  let known = Set.fromList (map Api.subjId (subjects ++ compSubjects))
-      subCompIds = nub
+  referenced <- subjectsFor env (referencedIds subjects)
+  -- The radicals each component kanji is itself built from, so the Ctrl-a
+  -- overlay can show a vocabulary's component kanji together with their
+  -- radical composition. Radicals repeat heavily across kanji, so most of
+  -- these are known already.
+  let known        = Set.fromList (map Api.subjId (subjects ++ referenced))
+      componentIds = Set.fromList (concatMap Api.subjComponentIds subjects)
+      radicalIds   = nub
         [ rid
-        | c <- compSubjects
+        | c <- referenced
+        , Api.subjId c `Set.member` componentIds
         , Api.subjType c == Api.Kanji
         , rid <- Api.subjComponentIds c
         , not (rid `Set.member` known)
         ]
-  subCompSubjects <- subjectsFor env subCompIds
-  let amalgIds = nub
-        [ aid
-        | s <- subjects
-        , Api.subjType s == Api.Kanji
-        , aid <- Api.subjAmalgamationIds s
-        ]
-  amalgSubjects <- subjectsFor env amalgIds
-  let simIds = nub
-        [ vid
-        | s <- subjects
-        , Api.subjType s == Api.Kanji
-        , vid <- Api.subjVisuallySimilarIds s
-        ]
-  simSubjects <- subjectsFor env simIds
+  radicals <- subjectsFor env radicalIds
   pure $ M.fromList
-    [ (Api.subjId s, s)
-    | s <- subjects ++ compSubjects ++ subCompSubjects ++ amalgSubjects ++ simSubjects
-    ]
+    [ (Api.subjId s, s) | s <- subjects ++ referenced ++ radicals ]
+
+-- | The subjects a batch names itself: what each item is built from, and
+-- for a kanji the vocabulary that uses it and the kanji that look like it.
+referencedIds :: [Api.Subject] -> [Api.SubjectId]
+referencedIds subjects = nub $
+     concatMap Api.subjComponentIds subjects
+  ++ [ rid
+     | s <- subjects
+     , Api.subjType s == Api.Kanji
+     , rid <- Api.subjAmalgamationIds s ++ Api.subjVisuallySimilarIds s
+     ]
 
 --------------------------------------------------------------------------------
 -- Reporting

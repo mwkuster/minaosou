@@ -14,6 +14,8 @@ module Util
   , trySync
   , displayWidth
   , wrapTextWidth
+  , Loadable(..)
+  , isLoading
   ) where
 
 import Control.Exception
@@ -32,6 +34,19 @@ import Graphics.Text.Width (safeWcwidth)
 import qualified Network.HTTP.Client as HC
 import qualified Network.HTTP.Req as Req
 import Network.HTTP.Types (statusCode, statusMessage)
+
+-- | Something that is fetched in the background, and where the fetching
+-- stands. A screen shows whichever of these it finds.
+data Loadable a
+  = NotLoaded
+  | Loading Text    -- ^ under way, with what is known of the progress (may be empty)
+  | Loaded a
+  | LoadFailed Text
+  deriving (Show, Eq)
+
+isLoading :: Loadable a -> Bool
+isLoading (Loading _) = True
+isLoading _           = False
 
 -- | Pad a String on the left with spaces to at least n characters (right-aligns text).
 strPadLeft :: Int -> String -> String

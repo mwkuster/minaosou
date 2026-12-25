@@ -44,18 +44,19 @@ The package is a **library** (`src/`, everything but the entry point) plus a thi
 ### Modules
 
 - **`App.hs`** / **`App/State.hs`** — The application: the screen stack, Home, Schedule, Forecast and Settings screens, and running sessions inside it. `App.State` is the pure part (Home's entries and counts, the settings form, the key tables), tested in `test/AppSpec.hs`.
-- **`Forecast.hs`** — `forecastReport`, a pure function from the measurements to the lines of the forecast, shared by `minaosou forecast` and the Forecast screen; `loadForecast` fetches through `ForecastCache`.
+- **`Forecast.hs`** — `forecastReport`, a pure function from the measurements to the lines of the forecast, shared by `minaosou forecast` and the Forecast screen; `loadForecast` fetches through `ForecastCache`. `paceInEffect` is the lesson pace the report is worked out for (asked for → measured → `assumedPace`), and what the Forecast screen's ←/→ step from.
+- **`Schedule.hs`** — The review schedule's table as text (`scheduleHeader`, `scheduleRows`), shared by `minaosou reviews`, the Schedule screen and a session's Ctrl-v overlay; the two TUI views draw it through `Tui.scheduleBody`.
 - **`Api.hs`** — WaniKani REST API client (`req` library). Fetches users, summaries, assignments, subjects; submits reviews. Subjects are batch-fetched in chunks of 100.
 - **`Cli.hs`** — `optparse-applicative` command/option definitions (`WhoAmI`, `Reviews`, `Study`, `Lessons`, `Leeches`, `Forecast`, `Init`).
 - **`Config.hs`** — Simple key=value config file parser for `~/.config/minaosou/config`.
 - **`ForecastCache.hs`** — Local cache of the two bulk collections `forecast` reads, with `updated_after` incremental refresh. See "Forecasting" below.
 - **`Srs.hs`** — Pure workload model behind `minaosou forecast`: the SRS ladder as an absorbing Markov chain. See "Forecasting" below.
-- **`Outbox.hs`** — The on-disk outbox (`pending_reviews.json`): entries with a kind (only reviews so far), read one entry at a time, and the timestamp rule for a retry.
+- **`Outbox.hs`** — The on-disk outbox (`pending_reviews.json`): entries with a kind (a review, or a lesson to start), read one entry at a time, and the timestamp rule for a retry.
 - **`Study.hs`** — What a session needs from outside the TUI: settings, `Env` (which also caches every subject fetched in the run), `prepare` for each `Activity` (fetching a batch into a `Prepared`), submitting, recording; shared by reviews, lessons and leech practice. What differs between reviews and lessons when handing over is a `Flow` (outbox kind, entry builder, wording, "is there more").
 - **`SubmitWorker.hs`** — Background delivery of reviews: outbox, retry/backoff, 422 handling. The only writer of the outbox. See "Review delivery" below.
 - **`Speech.hs`** — Reading example sentences aloud through the user's `tts_command` (text on stdin, audio on stdout), cached in `$XDG_CACHE_HOME/minaosou/speech/` under an FNV-1a key of command + text, played with `audio_player`. Off unless `tts_command` is set; `Tui.State.readAloud` (via `sentencesOnScreen`: the lesson card's Examples section, or the all-info overlay's item) decides what can be read, and `Tui.Draw.sentencesSection` draws the sentences the same way in both places. `contrib/tts/voicebox.sh` is the reference command.
 - **`Romaji.hs`** — Romaji→hiragana converter (longest-match-first lookup table). Handles consonant doubling, palatalized sounds, etc. Used by `Tui.normReading`.
-- **`Tui.hs`** — `brick`-based interactive study session; `runStudyTui :: StudyConfig -> SessionData -> SessionIO -> IO SessionOutcome`. The state and all its logic are in `Tui.State` (pure, tested), key handling in `Tui.Event`, rendering in `Tui.Draw`. See "Session state" below.
+- **`Tui.hs`** — Facade for the `brick`-based study session, which is one screen of `App`: `startSession :: StudyConfig -> SessionData -> IO AppState` builds its state, and the app hands it events (`handleEvent`), draws it (`drawUi`) and reads how it was left (`stLeave`). The state and all its logic are in `Tui.State` (pure, tested), key handling in `Tui.Event`, rendering in `Tui.Draw`. See "Session state" below.
 
 ### TUI Keybindings
 - `Enter` — submit answer
@@ -73,16 +74,18 @@ The package is a **library** (`src/`, everything but the entry point) plus a thi
 State is `Top`: a stack of `App.State.Screen`s (Home, Loading, Schedule, Forecast, Settings, Notice) plus, when one runs, a session (`Run`) on top of it. Esc pops (`back`); an empty stack ends the program, which is how the shortcut commands end when their session is left.
 
 - **Sessions are run, not owned.** `inSession` runs a `Tui` handler on the session's state with `nestEventM`, then looks at `stLeave`: the session only says how it was left (`Back | NextBatch | QuitApp`); the app calls the batch's `pFinish` (leech history, practice bookkeeping) and moves on. Never `halt` inside `Tui` — that would end the whole app.
-- **Background work comes back as events.** `Study.prepare` (fetching a batch), Home's counts, the schedule and the forecast run in forked threads and post `Event`s. A batch result carries the request id (`tPending`) and a session's events its run id, and are dropped when they no longer match — so Esc on a loading screen is safe and a late submit result cannot reach the next session.
+- **Background work comes back as events.** `Study.prepare` (fetching a batch), Home's counts, the schedule and the forecast run in forked threads (`fetching`) and post `Event`s. A batch result carries the id of its request, as does the `LoadingScreen` waiting for it, and a session's events carry its run id; what no longer matches is dropped — so Esc on a loading screen is safe and a late submit result cannot reach the next session. What is fetched is a `Util.Loadable` (`NotLoaded | Loading progress | Loaded | LoadFailed`); `loadSchedule` and `loadForecast` do nothing while theirs is `Loading`. Do not put a field next to one of these for what belongs inside it (the request id, the progress text).
+- **`Study.prepare` must not move the run's state**, because its result may be dropped. Leech practice used to take its round off the queue (`envPractice`) while preparing it, so Esc on the loading screen lost that round for the run; the queue now only moves when a round is finished (`afterPracticeRound`, called from `pFinish`), and an emptied queue is forgotten so the next practice starts again from the leech history.
 - **One worker per run.** `Study.withDelivery` wraps the whole app, so reviews and lesson starts keep going out across screens, and the farewell runs once, on exit. The ticker posts `Ticked`; the app polls the worker for the status row and forwards a `Tui.Tick` to the running session.
-- **Batch sizes on Home** (`App.State.BatchSizes`, `tBatch`): filled from the run's settings, changed with digits/Backspace/←→ on the selected entry, and applied to that round only (`applyBatch` builds the `Env` passed to `Study.prepare`); never written to the config. Saving in Settings resets them from the new settings.
-- **Home refreshes its counts when returned to** (`back`/`afterSession` → `loadHome`), not on a timer — decided with the user.
-- **Settings** writes each change at once with `Config.saveConfigValues` (keeps comments and unknown keys, 0600) and rebuilds the run's `Study.Settings`. The token is not on the screen.
-- **Keys:** screens without text entry use plain letters; `App.State.keysFor` is the one table per screen that both the hint line and `?` are drawn from. Sessions keep their Ctrl-chords.
+- **Home entries** open a round of an activity or a screen (`App.State.entryTarget`); the selection is the `HomeEntry` itself (`tHomeSel`), and what an activity is called comes from `activityName` everywhere.
+- **Batch sizes on Home** (`App.State.BatchSizes`, `tBatch`), keyed by `Study.Activity`: filled from the run's settings, changed with digits/Backspace/←→ on the selected entry, and applied to that round only (`applyBatch` builds the `Env` passed to `Study.prepare`); never written to the config. Saving in Settings resets them from the new settings. "All there are" is 0 as written and `Study.allItems` as a number to take; `Study.batchLimit`/`batchWritten` are the only two places that convert.
+- **Home refreshes its counts when returned to** (`back`/a session being left → `surfaced` → `loadHome`), not on a timer — decided with the user.
+- **Settings** writes each change at once with `Config.saveConfigValues` (keeps comments and unknown keys, 0600) and rebuilds the run's `Study.Settings` (`Study.homeSettings`). The token is not on the screen. A yes/no setting carries its default as a value (`BoolField`, from `Config.defaultSubmitAsYouGo`/`defaultAudioAutoplay`, which `Study` reads too) — it was once read off the text the screen shows for it.
+- **Keys:** screens without text entry use plain letters; `App.State.keysFor` is the one table per screen that both the hint line and `?` are drawn from. `Tui.verticalStep` is ↑↓/j/k wherever nothing is typed, in the app's screens and the session's alike. Sessions keep their Ctrl-chords.
 
 ### Session timer
 
-The top-right corner shows elapsed session time (`⏱ MM:SS`, `H:MM:SS` past the hour). A background thread in `Tui.withTicker` posts a `Tick` event once a second, which updates `stClock` (and polls the review delivery, see "Review delivery"); `stSessionStart` is the wall clock at TUI start. The timer is a row in the layout, not a `Brick` layer — a layer over the corner covers the box border underneath it.
+The top-right corner shows elapsed session time (`⏱ MM:SS`, `H:MM:SS` past the hour). A background thread in `App.withTicker` posts `Ticked` once a second, which the app forwards to the running session as `Tui.Tick`; that updates `stClock` (and polls the review delivery, see "Review delivery"); `stSessionStart` is the wall clock at TUI start. The timer is a row in the layout, not a `Brick` layer — a layer over the corner covers the box border underneath it.
 
 The clock **stops** when the last item leaves the queue: `Tui.Event.accountTime` runs after every key event and calls `freezeClock`, which sets `stSessionEnd` once the quiz is done. Display reads `stSessionEnd` in preference to `stClock`, so ticks after the end are ignored. Freezing on a key event rather than on a `Tick` keeps the stop time at the moment of the last answer.
 
@@ -94,14 +97,14 @@ Three things that used to be one flat record of 41 fields:
 
 - **`Quiz`** (`stQuiz`) — the question-and-answer engine: queue, typed input, per-subject `Progress`, `QuizPhase` (`Asking | WrongAnswer | Feedback | SynonymEntry | SynonymSubmitting`), answer tallies. It knows nothing about batches or WaniKani, which is what lets lessons reuse it. `answer` checks a typed answer; `resolve :: Resolution -> Q -> Quiz -> Quiz` (`Correct | Overridden | Missed | Deferred`) is the one transition. "The quiz is over" is `quizDone` (empty queue) and nothing else — there is no `Finished` mode to disagree with it.
 - **`SubmitPhase`** (`stSubmit`) — where the batch stands once the quiz is done: `NotSubmitted | Confirming | InFlight progress previousResult | Settled result | Failed text`. Everything the Done screen shows is derived from it (`submitBanner`, `hasNextBatch`, `shownDetails`, `wasSubmitted`). Do not add a flag next to it; the old code had a banner whose presence meant "submitted", a mode, a progress field and three booleans kept in step by hand.
-- **`SessionKind`** (`stKind`) — `Reviews AtEnd | Reviews AsCompleted | LeechPractice | Lessons`; test with `isPractice`/`isLessons`/`deliversAsCompleted`, not by matching in the draw or event code.
+- **`SessionKind`** (`stKind`) — `Reviews AtEnd | Reviews AsCompleted | LeechPractice | Lessons`; test with `isPractice`/`isLessons`/`deliversAsCompleted`, not by matching in the draw or event code. Wording that differs by kind is a function here too (`detailsHeading`).
 - **`Teach`** (`stTeach`) — a lesson batch's cards, `Just` while they are shown and `Nothing` once the quiz begins (and always for reviews). `sections` decides which of `Composition | Meaning | Reading | Examples` an item's card has; paging is `teachForward`/`teachBack`/`teachNextItem`/`teachPrevItem`, all pure and tested. `onScreenSubject` is the item being looked at — the card while teaching, the question after — and is what time is charged to and audio plays for. Card keys are plain letters (no text entry).
 
 The rules are pure functions with tests, and the event handlers only call them: `beginSubmit`, `applySubmitDone`, `applySubmitProgress`, `shouldAutoSubmit`, `shouldResubmit`, `doneCtrlS`, `applySynonymDone`. `initSession` builds the starting state for the program and for the tests alike.
 
-`Tui.Event.handleEvent` takes one `SessionEnv` (the session's `SessionIO` actions plus the channel). Dispatch is: overlay open → overlay keys; quiz not done → by `QuizPhase`; quiz done → by `SubmitPhase`. Background work goes through `background`, and the session is left through `leaveSession`/`leaveForNextBatch` (today `halt`; these are the two places that change when a session becomes one screen of a longer-lived app).
+`Tui.Event.handleEvent` takes one `SessionEnv` (the session's `SessionIO` actions plus how to post an event back to it). Dispatch is: overlay open → overlay keys; lesson cards shown → card keys; quiz not done → by `QuizPhase`; quiz done → by `SubmitPhase`. Everything that waits on the network goes through `background` — the Ctrl-v schedule too: `openSchedule` opens the overlay at once on a `Loading` schedule and `applyScheduleDone` fills it in (it used to fetch on the event thread and hold the screen still). The session is left through `leaveSession`/`leaveForNextBatch`/`quitApp`, which only set `stLeave`; `App` acts on it. The error and notice lines are drawn by `Tui.Draw.drawMessages` in every view.
 
-### Lessons (`Study.runLessons`)
+### Lessons (`Study.prepare LessonsActivity`)
 
 The queue is `GET /assignments?immediately_available_for_lessons=true`, all of it, each with its level. Lessons already in the outbox waiting to be started, and anything above min(user level, `subscription.max_level_granted`), are left out. Only the levels the first N can come from have their subjects fetched; `Api.lessonOrder` sorts by (level, `lesson_position`, id) — WaniKani's own order — and the first N are the batch (`chooseLessons`). N is `--count`, then `lesson_batch_size`, then the user's `preferences.lessons_batch_size`, then 5.
 
@@ -146,12 +149,12 @@ moves the assignment out of the queue. Do not add a path that POSTs a review
 without `enqueue`; that was the bug class behind the 2026-07 lost-review
 incidents (a network call between "answered" and "persisted").
 
-- **Entries.** An `Outbox.Entry` has a kind (`What`; only `Review` so far),
+- **Entries.** An `Outbox.Entry` has a kind (`What`: `Review` or `Start`),
   and everything in the worker is keyed by `(Kind, AssignmentId)`. The worker
   does not know what a review is: it moves entries through `Deps.dSend` and
-  gets a `Receipt` back. A second kind (starting a lesson) adds a constructor
-  to `What`, `Kind` and `Receipt`, a case in `Study.workerDeps`, and nothing in
-  the worker.
+  gets a `Receipt` back. A further kind adds a constructor to `What`, `Kind`
+  and `Receipt`, a case in `Study.workerDeps`, and nothing in the worker --
+  which is how starting a lesson was added.
 - **The file** keeps the name and field names 1.3.0 wrote. It is read one
   entry at a time (`decodeOutbox`): entries this version cannot read are
   carried through every rewrite (`ldForeign`), and a file that is not an

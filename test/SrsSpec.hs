@@ -202,6 +202,19 @@ spec = describe "Srs" $ do
       line params "  reviews per item" `shouldBe` ["  reviews per item             10.0   (median 10; the gap is the leech tail)"]
     it "takes the measured pace when none is given" $
       Forecast.measuredPace params now prog `shouldBe` 1.0
+    it "works the report out for that pace" $
+      Forecast.paceInEffect params now prog `shouldBe` 1.0
+    it "works it out for the pace asked for instead" $
+      Forecast.paceInEffect params { Forecast.fpLessons = Just 12 } now prog `shouldBe` 12
+    -- The Forecast screen steps from this figure. It used to step from the
+    -- measured pace alone, so with nothing measured the report said 10 and
+    -- the first step went to 2.
+    it "assumes a pace when none was asked for and none can be measured" $ do
+      let later = addUTCTime (400 * 86400) now
+      Forecast.measuredPace params later prog `shouldBe` 0
+      Forecast.paceInEffect params later prog `shouldBe` Forecast.assumedPace
+      filter ("At 10 lessons/day (assumed" `isPrefixOf`) (Forecast.forecastReport params wkSystem later prog stats)
+        `shouldSatisfy` (not . null)
     it "says where the pace came from" $
       line params "At 1 lessons/day (your own pace" `shouldSatisfy` (not . null)
     it "uses the pace it is given instead" $ do
@@ -219,4 +232,10 @@ spec = describe "Srs" $ do
         `shouldBe` ["Nothing to measure yet -- do some reviews and try again."]
     it "keeps line breaks out of its lines" $
       filter ("\n" `isInfixOf`) (report params { Forecast.fpBudget = Just 50 }) `shouldBe` []
+
+  describe "Forecast.progressText" $ do
+    it "says what a full read has got to" $
+      Forecast.progressText False "answer record" 1500 `shouldBe` "Reading your answer record… 1,500 records"
+    it "says what a check for changes has found" $
+      Forecast.progressText True "item progress" 12 `shouldBe` "Checking your item progress… 12 changed"
 

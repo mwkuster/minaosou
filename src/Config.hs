@@ -9,6 +9,8 @@ module Config
   , initConfig
   , defaultBatchSize
   , defaultRequeueAfter
+  , defaultSubmitAsYouGo
+  , defaultAudioAutoplay
   , setConfigValues
   , saveConfigValues
   , configPath
@@ -39,6 +41,14 @@ defaultBatchSize = 10
 
 defaultRequeueAfter :: Int
 defaultRequeueAfter = 7
+
+-- | Each review goes out as its item is completed, unless the file says
+-- otherwise (since 2.0).
+defaultSubmitAsYouGo :: Bool
+defaultSubmitAsYouGo = True
+
+defaultAudioAutoplay :: Bool
+defaultAudioAutoplay = False
 
 data MinaosouConfig = MinaosouConfig
   { cfgToken :: Maybe String

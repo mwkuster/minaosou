@@ -13,6 +13,9 @@ module Forecast
   , loadForecast
   , forecastReport
   , measuredPace
+  , paceInEffect
+  , assumedPace
+  , progressText
   ) where
 
 import qualified Api
@@ -106,10 +109,31 @@ measuredPace opts now prog = fromIntegral startedIn / fromIntegral windowDays
     cutoff     = addUTCTime (negate (fromIntegral windowDays * 86400)) now
     startedIn  = length [ () | p <- prog, Just s <- [Api.pgStartedAt p], s >= cutoff ]
 
+-- | The pace taken when none was asked for and none can be measured.
+assumedPace :: Double
+assumedPace = 10
+
+-- | The lesson pace the report is worked out for: the one asked for, or
+-- else the measured one, or else 'assumedPace'. The Forecast screen steps
+-- from this same figure, so its arrows start from what the report shows.
+paceInEffect :: ForecastParams -> UTCTime -> [Api.Progress] -> Double
+paceInEffect opts now prog = case fpLessons opts of
+  Just n -> fromIntegral (max 1 n)
+  Nothing
+    | pace > 0  -> pace
+    | otherwise -> assumedPace
+  where pace = measuredPace opts now prog
+
+-- | What 'loadForecast' is reading and how far it has got, in words.
+progressText :: Bool -> String -> Int -> String
+progressText incremental what n =
+  (if incremental then "Checking your " else "Reading your ") <> what <> "… "
+  <> groupDigits n <> (if incremental then " changed" else " records")
+
 -- | One or more lines of the report. A string with line breaks in it is
 -- several lines.
 say :: String -> Writer [String] ()
-say = tell . lines' 
+say = tell . lines'
   where lines' "" = [""]
         lines' x  = lines x
 
@@ -138,13 +162,8 @@ forecastReport opts sys now prog stats = execWriter $ do
           pj    = Srs.project sys model
 
           windowDays = max 1 (fpDays opts)
-          cutoff     = addUTCTime (negate (fromIntegral windowDays * 86400)) now
-          startedIn  = length [ () | p <- prog, Just s <- [Api.pgStartedAt p], s >= cutoff ]
-          pace       = fromIntegral startedIn / fromIntegral windowDays :: Double
-          lessons    = case fpLessons opts of
-                         Just n            -> fromIntegral (max 1 n)
-                         Nothing | pace > 0 -> pace
-                         Nothing            -> 10
+          pace       = measuredPace opts now prog
+          lessons    = paceInEffect opts now prog
           paceNote = case fpLessons opts of
             Just _             -> ""
             Nothing | pace > 0 -> " (your own pace over the last " <> show windowDays <> " days)"

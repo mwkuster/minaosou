@@ -12,6 +12,7 @@ import Data.Time.LocalTime (utc)
 import qualified Api
 import qualified SubmitWorker as SW
 import qualified Tui
+import Util (Loadable(..))
 
 --------------------------------------------------------------------------------
 -- Helpers
@@ -528,10 +529,6 @@ spec = do
         Tui.doneCtrlS (Tui.applySubmitDone (Left "boom") finished) `shouldBe` Tui.AskConfirm
 
     describe "what the session reports back" $ do
-      it "says whether the next batch was asked for" $
-        Tui.soExit (Tui.sessionOutcome finished { Tui.stLeave = Just Tui.NextBatch }) `shouldBe` Tui.NextBatch
-      it "counts a session nobody said how to leave as left by going back" $
-        Tui.soExit (Tui.sessionOutcome finished) `shouldBe` Tui.Back
       it "carries the misses of a submitted batch" $
         Tui.soWrongCounts (Tui.sessionOutcome (settled result finished)) `shouldBe` Just [(sid 1, 1, 0)]
       it "carries nothing for a batch that was abandoned" $
@@ -551,7 +548,38 @@ spec = do
     it "starts the clock at the given moment and leaves it running" $
       (Tui.stSessionStart st, Tui.stSessionEnd st) `shouldBe` (start0, Nothing)
     it "has fetched no review schedule yet" $
-      Tui.stSchedule st `shouldBe` Nothing
+      Tui.stSchedule st `shouldBe` NotLoaded
+
+  -- Ctrl-v used to fetch the schedule on the event thread, and the screen
+  -- stood still until WaniKani answered or the retries ran out.
+  describe "the review schedule overlay" $ do
+    let st       = Tui.initSession config0 data0 start0 []
+        summary  = Api.Summary { Api.summaryReviews = [], Api.summaryLessons = [] }
+        (opened, fetch) = Tui.openSchedule st
+    it "opens at once, saying that it is fetching" $
+      (Tui.stOverlay opened, Tui.stSchedule opened) `shouldBe` (Tui.ReviewSchedule, Loading "")
+    it "asks for the schedule to be fetched" $
+      fetch `shouldBe` True
+    it "does not ask twice when it is closed and opened again meanwhile" $ do
+      let (again, fetchAgain) = Tui.openSchedule opened { Tui.stOverlay = Tui.NoOverlay }
+      (Tui.stOverlay again, fetchAgain) `shouldBe` (Tui.ReviewSchedule, False)
+    it "shows the schedule when it arrives" $
+      Tui.stSchedule (Tui.applyScheduleDone (Right (start0, summary)) opened)
+        `shouldBe` Loaded (start0, summary)
+    it "says why when it could not be fetched" $
+      Tui.stSchedule (Tui.applyScheduleDone (Left "no route to host") opened)
+        `shouldBe` LoadFailed "no route to host"
+    it "stays closed when the answer comes after it was closed" $
+      Tui.stOverlay (Tui.applyScheduleDone (Right (start0, summary)) opened { Tui.stOverlay = Tui.NoOverlay })
+        `shouldBe` Tui.NoOverlay
+    it "fetches afresh the next time it is opened" $
+      snd (Tui.openSchedule (Tui.applyScheduleDone (Right (start0, summary)) opened)) `shouldBe` True
+
+  describe "the heading over a batch's results" $
+    it "says what became of the batch, for each kind of session" $
+      map Tui.detailsHeading [Tui.Reviews Tui.AtEnd, Tui.Reviews Tui.AsCompleted, Tui.LeechPractice, Tui.Lessons]
+        `shouldBe` [ "--- submitted ---", "--- submitted ---"
+                   , "--- practice recorded ---", "--- started on WaniKani ---" ]
 
   -- "Adding synonym…" used to ignore every key until WaniKani answered.
   -- Now that Esc goes back without waiting, the answer can arrive when the

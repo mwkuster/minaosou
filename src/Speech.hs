@@ -16,6 +16,7 @@ module Speech
   , cacheKey
   , synthesizeCached
   , speak
+  , playWith
   ) where
 
 import Control.Concurrent.Async (concurrently)
@@ -101,7 +102,13 @@ speak :: String -> String -> Text -> IO ()
 speak player command text = do
   dir  <- speechCacheDir
   path <- synthesizeCached dir command text
-  let (exe, args) = case words player of
-        []       -> ("mpv", [])
-        (w : ws) -> (w, ws)
-  void (spawnProcess exe (args ++ [path]))
+  playWith player path
+
+-- | Start the audio player command on a file or a URL, which goes last on
+-- its command line, and do not wait for it to finish.
+playWith :: String -> String -> IO ()
+playWith player target = void (spawnProcess exe (args ++ [target]))
+  where
+    (exe, args) = case words player of
+      []       -> ("mpv", [])
+      (w : ws) -> (w, ws)

@@ -8,16 +8,18 @@ module Tui
   , SessionEnv(..)
   , handleEvent
   , autoplayIfNeeded
+  , verticalStep
   , drawUi
   , theMap
   , wideTxtWrap
   , hintBox
+  , scheduleBody
   , startSession
   ) where
 
 import Tui.State
-import Tui.Draw (drawUi, hintBox, theMap, wideTxtWrap)
-import Tui.Event (SessionEnv(..), handleEvent, shuffle, autoplayIfNeeded)
+import Tui.Draw (drawUi, hintBox, scheduleBody, theMap, wideTxtWrap)
+import Tui.Event (SessionEnv(..), handleEvent, shuffle, autoplayIfNeeded, verticalStep)
 
 import Data.Time (getCurrentTime)
 

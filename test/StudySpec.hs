@@ -79,6 +79,22 @@ spec = describe "Study" $ do
     it "sends reviews as they are completed when the flag asks for it, whatever the config" $
       Study.sDelivery (settings "submit_as_you_go=false\n" (Cli.StudyOpts Nothing Nothing True)) `shouldBe` Tui.AsCompleted
 
+  describe "settings for a run that starts on Home" $ do
+    it "are the config file's, with nothing to overrule it" $
+      Study.homeSettings (Config.parseConfig "batch_size=5\nsubmit_as_you_go=false\n")
+        `shouldBe` Study.reviewSettings (Config.parseConfig "batch_size=5\nsubmit_as_you_go=false\n")
+                                        Cli.noStudyOpts
+    it "take the yes/no defaults from where the Settings screen takes them" $ do
+      let s = Study.homeSettings (Config.parseConfig "")
+      (Study.sDelivery s == Tui.AsCompleted, Study.sAudioAutoplay s)
+        `shouldBe` (Config.defaultSubmitAsYouGo, Config.defaultAudioAutoplay)
+
+  describe "a batch size of \"all there are\"" $ do
+    it "is written as 0" $
+      (Study.batchLimit 0, Study.batchWritten Study.allItems) `shouldBe` (Study.allItems, 0)
+    it "leaves any other size as it is, both ways" $
+      map (Study.batchWritten . Study.batchLimit) [1, 10, 999] `shouldBe` [1, 10, 999]
+
   it "takes the read-aloud command from the config" $
     Study.sTtsCommand (Study.reviewSettings (Config.parseConfig "tts_command=~/bin/say -v 3\n")
                                             (Cli.StudyOpts Nothing Nothing False))
@@ -112,6 +128,42 @@ spec = describe "Study" $ do
       ids (Study.chooseLessons 2 [subj 1 5 3, subj 2 4 9, subj 3 5 1, subj 4 4 2]) `shouldBe` [4, 2]
     it "takes what there is when fewer are waiting" $
       ids (Study.chooseLessons 10 [subj 1 5 3]) `shouldBe` [1]
+
+  describe "the leech practice queue" $ do
+    let ids = map Api.SubjectId
+    it "takes a batch's worth from the front, and says that more follow" $
+      Study.practiceRound 2 (ids [1, 2, 3]) `shouldBe` (ids [1, 2], True)
+    it "says when the round is the last" $
+      Study.practiceRound 5 (ids [1, 2, 3]) `shouldBe` (ids [1, 2, 3], False)
+    it "has no round when nothing is queued" $
+      Study.practiceRound 5 [] `shouldBe` ([], False)
+    it "moves on once a round is finished" $
+      Study.afterPracticeRound True (ids [1, 2]) (Just (ids [1, 2, 3])) `shouldBe` Just (ids [3])
+    -- Preparing a round used to take it off the queue, so one prepared and
+    -- never finished -- Esc while it was loading -- was lost for the run.
+    it "keeps a round that was not finished at the front" $
+      Study.afterPracticeRound False (ids [1, 2]) (Just (ids [1, 2, 3])) `shouldBe` Just (ids [1, 2, 3])
+    it "gives the same round again until it is finished" $ do
+      let queue = Just (ids [1, 2, 3])
+          again = Study.afterPracticeRound False (ids [1, 2]) queue
+      fmap (fst . Study.practiceRound 2) again `shouldBe` Just (ids [1, 2])
+    -- A finished queue used to stay behind empty, and the next practice
+    -- from Home said there were no leeches.
+    it "forgets a queue with nothing left, so practice starts again from the history" $
+      Study.afterPracticeRound True (ids [3]) (Just (ids [3])) `shouldBe` Nothing
+
+  describe "the subjects a batch refers to" $ do
+    let ids = map Api.SubjectId
+        kanji = subject { Api.subjComponentIds = ids [10, 11], Api.subjAmalgamationIds = ids [20]
+                        , Api.subjVisuallySimilarIds = ids [30] }
+        vocab = subject { Api.subjId = Api.SubjectId 2, Api.subjType = Api.Vocabulary
+                        , Api.subjComponentIds = ids [1, 10], Api.subjAmalgamationIds = ids [99] }
+    it "are a kanji's components, the vocabulary using it and its look-alikes" $
+      Study.referencedIds [kanji] `shouldBe` ids [10, 11, 20, 30]
+    it "are only the components for anything that is not a kanji" $
+      Study.referencedIds [vocab] `shouldBe` ids [1, 10]
+    it "names each subject once across the batch" $
+      Study.referencedIds [kanji, vocab] `shouldBe` ids [10, 11, 1, 20, 30]
 
   describe "a lesson's line on the Done screen" $ do
     let asg       = Api.Assignment { Api.asId = Api.AssignmentId 101, Api.asSubjectId = Api.SubjectId 1, Api.asSrsStage = Api.Initiate }

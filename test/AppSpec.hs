@@ -1,14 +1,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | The application's pure parts: what Home lists, the Forecast screen's
--- pace, and editing a setting.
+-- | The application's pure parts: what Home lists and opens, the batch
+-- sizes on it, the Forecast screen's pace, and editing a setting.
 module AppSpec (spec) where
 
 import Test.Hspec
 
 import qualified Api
 import qualified App.State as S
-import qualified Cli
 import qualified Config
 import qualified Study
 import qualified Data.Text as T
@@ -32,6 +31,25 @@ spec = describe "App" $ do
       take 1 S.homeEntries `shouldBe` [S.EReviews]
     it "opens each entry with its own key" $
       map S.entryKey S.homeEntries `shouldBe` "rlpsfc"
+    it "starts a round from the first three entries and opens a screen from the rest" $
+      map S.entryTarget S.homeEntries `shouldBe`
+        [ Left Study.ReviewsActivity, Left Study.LessonsActivity, Left Study.PracticeActivity
+        , Right S.ScheduleScreen, Right S.ForecastScreen, Right S.SettingsScreen ]
+    it "gives a batch size to the entries that start a round, and to no other" $
+      [ e | e <- S.homeEntries, S.entryActivity e /= Nothing ]
+        `shouldBe` [S.EReviews, S.ELessons, S.EPractice]
+    it "calls an entry what its activity is called everywhere else" $
+      map S.entryName S.homeEntries
+        `shouldBe` ["Reviews", "Lessons", "Leech practice", "Schedule", "Forecast", "Settings"]
+    it "moves the selection one entry at a time and stops at the ends" $ do
+      S.moveEntry 1 S.EReviews `shouldBe` S.ELessons
+      S.moveEntry (-1) S.EReviews `shouldBe` S.EReviews
+      S.moveEntry 1 S.ESettings `shouldBe` S.ESettings
+      S.moveEntry (-1) S.ESettings `shouldBe` S.EForecast
+    it "has something to say when an activity has nothing to do" $
+      map S.nothingToDo [Study.ReviewsActivity, Study.LessonsActivity, Study.PracticeActivity]
+        `shouldBe` [ "No reviews available right now.", "No lessons available right now."
+                   , "No leeches to practise." ]
 
     describe "its counts" $ do
       let summary = Api.Summary
@@ -50,41 +68,54 @@ spec = describe "App" $ do
         S.hcNextReviews (S.homeCounts t0 summary { Api.summaryReviews = [bucket 0 [1]] } 0) `shouldBe` Nothing
 
   describe "batch sizes on Home" $ do
-    let settings = (Study.reviewSettings (Config.parseConfig "batch_size=30\n") (Cli.StudyOpts Nothing Nothing False))
+    let settings = Study.homeSettings (Config.parseConfig "batch_size=30\n")
+        reviews  = Study.ReviewsActivity
+        lessons  = Study.LessonsActivity
+        practice = Study.PracticeActivity
         bs0 = S.batchSizes settings 5
-        typed :: S.HomeEntry -> String -> S.BatchSizes
-        typed e cs = foldl (flip (S.typeBatchDigit e)) bs0 cs
+        typed :: Study.Activity -> String -> S.BatchSizes
+        typed act cs = foldl (flip (S.typeBatchDigit act)) bs0 cs
     it "starts from the settings" $
-      map (`S.batchOf` bs0) [S.EReviews, S.ELessons, S.EPractice, S.ESchedule]
-        `shouldBe` [Just 30, Just 5, Just 30, Nothing]
+      map (`S.batchOf` bs0) [reviews, lessons, practice] `shouldBe` [30, 5, 30]
     it "shows a review batch of all that are due as \"all\"" $ do
-      let allDue = S.batchSizes settings { Study.sBatchSize = maxBound } 5
-      S.batchOf S.EReviews allDue `shouldBe` Just 0
-      S.batchShown S.EReviews 0 `shouldBe` "all"
+      let allDue = S.batchSizes settings { Study.sBatchSize = Study.allItems } 5
+      S.batchOf reviews allDue `shouldBe` 0
+      S.batchShown reviews 0 `shouldBe` "all"
+      S.batchShown practice 0 `shouldBe` "all"
+    it "never shows a lesson batch as \"all\"" $
+      S.batchShown lessons 0 `shouldBe` "0"
     it "replaces the number with the first digit typed, then appends" $ do
-      S.batchOf S.EReviews (typed S.EReviews "1") `shouldBe` Just 1
-      S.batchOf S.EReviews (typed S.EReviews "15") `shouldBe` Just 15
+      S.batchOf reviews (typed reviews "1") `shouldBe` 1
+      S.batchOf reviews (typed reviews "15") `shouldBe` 15
     it "starts afresh once typing has stopped" $
-      S.batchOf S.EReviews (S.typeBatchDigit S.EReviews (head "8") (S.stopTyping (typed S.EReviews "15")))
-        `shouldBe` Just 8
-    it "only changes the entry it is typed on" $
-      S.batchOf S.ELessons (typed S.EReviews "12") `shouldBe` Just 5
+      S.batchOf reviews (S.typeBatchDigit reviews '8' (S.stopTyping (typed reviews "15"))) `shouldBe` 8
+    it "only changes the activity it is typed for" $ do
+      S.batchOf lessons (typed reviews "12") `shouldBe` 5
+      S.batchOf practice (typed reviews "12") `shouldBe` 30
+    it "takes no more than three digits" $
+      S.batchOf reviews (typed reviews "12345") `shouldBe` 999
+    it "ignores what is not a digit" $
+      S.typeBatchDigit reviews 'x' bs0 `shouldBe` bs0
     it "steps by one, never below one lesson or below \"all\"" $ do
-      S.batchOf S.ELessons (S.stepBatch 1 S.ELessons bs0) `shouldBe` Just 6
-      S.batchOf S.ELessons (iterate (S.stepBatch (-1) S.ELessons) bs0 !! 10) `shouldBe` Just 1
-      S.batchOf S.EReviews (iterate (S.stepBatch (-1) S.EReviews) bs0 !! 40) `shouldBe` Just 0
+      S.batchOf lessons (S.stepBatch 1 lessons bs0) `shouldBe` 6
+      S.batchOf lessons (iterate (S.stepBatch (-1) lessons) bs0 !! 10) `shouldBe` 1
+      S.batchOf reviews (iterate (S.stepBatch (-1) reviews) bs0 !! 40) `shouldBe` 0
     it "turns a lesson size typed down to nothing into one" $
-      S.batchOf S.ELessons (S.stopTyping (S.eraseBatchDigit S.ELessons bs0)) `shouldBe` Just 1
+      S.batchOf lessons (S.stopTyping (S.eraseBatchDigit lessons bs0)) `shouldBe` 1
     it "gives the round its size, and leaves the settings otherwise alone" $ do
-      let bs = typed S.ELessons "3"
-      Study.sLessonBatch (S.applyBatch Study.LessonsActivity bs settings) `shouldBe` Just 3
-      Study.sBatchSize (S.applyBatch Study.LessonsActivity bs settings) `shouldBe` 30
-      Study.sBatchSize (S.applyBatch Study.ReviewsActivity (typed S.EReviews "0") settings) `shouldBe` maxBound
-    it "does nothing for an entry without a size" $
-      S.typeBatchDigit S.ESchedule '7' bs0 `shouldBe` bs0
+      let bs = typed lessons "3"
+      Study.sLessonBatch (S.applyBatch lessons bs settings) `shouldBe` Just 3
+      Study.sBatchSize (S.applyBatch lessons bs settings) `shouldBe` 30
+      Study.sBatchSize (S.applyBatch reviews (typed reviews "0") settings) `shouldBe` Study.allItems
+    it "gives practice its own size, not the one typed for reviews" $ do
+      let bs = typed reviews "7"
+      Study.sBatchSize (S.applyBatch practice bs settings) `shouldBe` 30
+      Study.sBatchSize (S.applyBatch practice (typed practice "4") settings) `shouldBe` 4
+    it "never starts a lesson round of nothing" $
+      Study.sLessonBatch (S.applyBatch lessons (S.eraseBatchDigit lessons bs0) settings) `shouldBe` Just 1
 
   describe "the Forecast screen's pace" $ do
-    it "steps up from the measured pace, rounded" $
+    it "steps up from the pace shown, rounded" $
       S.stepPace 1 3.6 Nothing `shouldBe` Just 5
     it "steps from the pace already chosen" $
       S.stepPace (-1) 3.6 (Just 9) `shouldBe` Just 8
@@ -137,6 +168,22 @@ spec = describe "App" $ do
         fmap snd (S.toggleField autoplay) `shouldBe` Just ("audio_autoplay", Just "false")
       it "switches from its default when the file does not set it" $
         fmap snd (S.toggleField asYouGo) `shouldBe` Just ("submit_as_you_go", Just "false")
+      -- The default used to be read off the text the screen shows for it.
+      it "takes that default from the settings themselves, whatever the screen calls it" $ do
+        let field sf = S.sfFields sf !! S.sfSel sf
+            unset    = S.sfFields (S.settingsForm (Config.parseConfig ""))
+        S.fType (field asYouGo) `shouldBe` S.BoolField Config.defaultSubmitAsYouGo
+        [ S.fType f | f <- unset, S.fKey f == "audio_autoplay" ]
+          `shouldBe` [S.BoolField Config.defaultAudioAutoplay]
+      it "shows an unset one as its default says" $ do
+        let shown k = [ S.fieldShown f | f <- S.sfFields (S.settingsForm (Config.parseConfig "")), S.fKey f == k ]
+        shown "submit_as_you_go" `shouldBe` ["yes (default)"]
+        shown "audio_autoplay" `shouldBe` ["no (default)"]
+      it "shows a set one as yes or no" $
+        S.fieldShown (S.sfFields autoplay !! S.sfSel autoplay) `shouldBe` "yes"
+      it "switches back and forth" $ do
+        let Just (once, _) = S.toggleField asYouGo
+        fmap snd (S.toggleField once) `shouldBe` Just ("submit_as_you_go", Just "true")
       it "is not switchable when it is a number" $
         fmap snd (S.toggleField sf0) `shouldBe` Nothing
 
@@ -144,9 +191,17 @@ spec = describe "App" $ do
       snd (S.resetField sf0) `shouldBe` ("batch_size", Nothing)
 
   describe "keys" $ do
-    it "has help for every screen one can land on outside a session" $
-      [ k | k <- [S.KHome, S.KLoading, S.KSchedule, S.KForecast, S.KSettings, S.KNotice], null (S.keysFor k) ]
+    it "has help for every screen" $
+      [ s | s <- [ S.HomeScreen, S.LoadingScreen 1 Study.ReviewsActivity, S.ScheduleScreen
+                 , S.ForecastScreen, S.SettingsScreen, S.NoticeScreen "" ]
+          , null (S.keysFor s) ]
         `shouldBe` []
     it "lists on Home the key for every entry" $
       [ [S.entryKey e] | e <- S.homeEntries ]
-        `shouldSatisfy` all (`elem` map (T.unpack . fst) (S.keysFor S.KHome))
+        `shouldSatisfy` all (`elem` map (T.unpack . fst) (S.keysFor S.HomeScreen))
+
+  describe "the loading screen" $
+    -- The answer to an earlier request must not open a session on a later
+    -- request's screen, even for the same activity.
+    it "is a different screen for each request" $
+      S.LoadingScreen 1 Study.ReviewsActivity `shouldNotBe` S.LoadingScreen 2 Study.ReviewsActivity
