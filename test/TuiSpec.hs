@@ -575,6 +575,81 @@ spec = do
     it "fetches afresh the next time it is opened" $
       snd (Tui.openSchedule (Tui.applyScheduleDone (Right (start0, summary)) opened)) `shouldBe` True
 
+  -- Esc used to leave a session at once, from the question and the Done
+  -- screen alike -- the key that also closes every overlay and the
+  -- wrong-answer screen.
+  describe "leaving a session" $ do
+    let qs        = [mkQ kanjiSubj Tui.QMeaning, mkQ kanjiSubj Tui.QReading, mkQ radicalSubj Tui.QMeaning]
+        ofKind kind st = st { Tui.stKind = kind }
+        withProgress prog = Tui.onQuiz (\qz -> qz { Tui.qzProgress = M.fromList prog })
+        untouched = [ (sid 1, Tui.Progress False True False 0 0), (sid 2, Tui.Progress False False False 0 0) ]
+        oneDone   = [ (sid 1, Tui.Progress False True False 1 0), (sid 2, Tui.Progress True False False 0 0) ]
+        midway    = withProgress untouched (quizOf 7 qs)
+        over      = withQueue [] midway
+        asked     = Tui.requestLeave (typing "ab" midway)
+        cards     = Tui.initSession config0 { Tui.scKind = Tui.Lessons }
+                      data0 { Tui.sdSubjects = [radicalSubj, kanjiSubj] } start0 qs
+        how st    = (Tui.stOverlay st, Tui.stLeave st)
+
+    describe "while there are questions left" $ do
+      it "asks first" $
+        how asked `shouldBe` (Tui.LeaveConfirm, Nothing)
+      it "leaves on yes" $
+        how (Tui.answerLeave True asked) `shouldBe` (Tui.NoOverlay, Just Tui.Back)
+      it "stays on no, with the question and what was typed as they were" $ do
+        let stayed = Tui.answerLeave False asked
+        (how stayed, typed stayed, upcoming stayed)
+          `shouldBe` ((Tui.NoOverlay, Nothing), "ab", upcoming midway)
+      it "has no viewport to scroll while it asks" $
+        Tui.overlayViewport Tui.LeaveConfirm `shouldBe` Nothing
+
+    it "asks on a lesson card too" $
+      how (Tui.requestLeave cards) `shouldBe` (Tui.LeaveConfirm, Nothing)
+
+    describe "once the quiz is done" $ do
+      it "asks while the batch has not been submitted" $
+        how (Tui.requestLeave over) `shouldBe` (Tui.LeaveConfirm, Nothing)
+      it "asks while the submission is only being confirmed" $
+        how (Tui.requestLeave over { Tui.stSubmit = Tui.Confirming }) `shouldBe` (Tui.LeaveConfirm, Nothing)
+      it "asks for a practice round that has not been recorded" $
+        how (Tui.requestLeave (ofKind Tui.LeechPractice over)) `shouldBe` (Tui.LeaveConfirm, Nothing)
+      -- Everything is in the outbox before it is sent.
+      it "leaves at once while the batch is going out" $
+        how (Tui.requestLeave (fst (Tui.beginSubmit over))) `shouldBe` (Tui.NoOverlay, Just Tui.Back)
+      it "leaves at once when it has been submitted" $
+        how (Tui.requestLeave (submitted over)) `shouldBe` (Tui.NoOverlay, Just Tui.Back)
+      it "leaves at once when every item went out as it was completed" $
+        map (how . Tui.requestLeave . (`ofKind` over)) [Tui.Reviews Tui.AsCompleted, Tui.Lessons]
+          `shouldBe` replicate 2 (Tui.NoOverlay, Just Tui.Back)
+
+    describe "what it says leaving would cost" $ do
+      let asYouGo = ofKind (Tui.Reviews Tui.AsCompleted)
+      it "counts what has gone out and what stays due, sending as you go" $
+        Tui.leaveWarning (asYouGo (withProgress oneDone midway)) `shouldBe`
+          "1 of 2 items is finished and handed over to WaniKani. The other one stays due, \
+          \and what you have answered on it so far is not kept."
+      it "says so when nothing is finished yet" $
+        Tui.leaveWarning (asYouGo midway) `shouldBe`
+          "No item of this batch is finished yet. Both stay due, and what you have answered so far is not kept."
+      it "says that nothing at all has gone out when the batch is sent at the end" $
+        Tui.leaveWarning midway `shouldBe`
+          "Nothing of this batch has been sent to WaniKani: with submit_as_you_go off, a batch \
+          \goes out when it is finished. Both stay due, and the answers given so far are not kept."
+      it "points at Ctrl-s for a finished batch that was not submitted" $
+        Tui.leaveWarning over `shouldBe`
+          "This batch has not been submitted yet (Ctrl-s does that). Leaving now drops its \
+          \answers, and both stay due."
+      it "says that no lesson has been started while the cards are shown" $
+        Tui.leaveWarning cards `shouldBe`
+          "No lesson has been started yet. The same items will be offered again."
+      it "counts the lessons that were started once the quiz runs" $
+        Tui.leaveWarning (withProgress oneDone (Tui.finishTeaching cards)) `shouldBe`
+          "1 of 2 lessons is finished and handed over to WaniKani. The other one stays in your lessons."
+      it "says that a practice round is not recorded" $
+        Tui.leaveWarning (ofKind Tui.LeechPractice midway) `shouldBe`
+          "Nothing of this practice round has been recorded. Leaving now drops it, \
+          \and the same items come up again in the next round."
+
   describe "the heading over a batch's results" $
     it "says what became of the batch, for each kind of session" $
       map Tui.detailsHeading [Tui.Reviews Tui.AtEnd, Tui.Reviews Tui.AsCompleted, Tui.LeechPractice, Tui.Lessons]

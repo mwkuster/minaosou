@@ -246,7 +246,7 @@ Screens where nothing is typed use plain keys. `?` on any of them lists its keys
 
 Settings are written to the config file the moment you change them, and the run takes them on at once. Home refreshes its counts each time you come back to it.
 
-In a session, `Esc` goes back to Home (or ends the program, when the session was started with `minaosou study`, `lessons` or `leeches --study`); `Ctrl-n` on the Done screen goes straight on to the next batch.
+In a session, `Esc` goes back to Home (or ends the program, when the session was started with `minaosou study`, `lessons` or `leeches --study`); `Ctrl-n` on the Done screen goes straight on to the next batch. Where leaving would drop something -- questions or lesson cards still to go, or a finished batch that has not been submitted -- `Esc` first asks "Leave?" and says what would be lost; only `y` leaves.
 
 ### During a review
 
@@ -260,8 +260,15 @@ In a session, `Esc` goes back to Home (or ends the program, when the session was
 | `Ctrl-u` | User info overlay |
 | `Ctrl-v` | Review schedule overlay |
 | `Ctrl-s` | Retry sending unsent reviews now, instead of waiting for the next automatic attempt |
-| `Esc` | Leave the session (back to Home) |
+| `Esc` | Leave the session (back to Home), after asking |
 | `Ctrl-q` | Quit |
+
+### "Leave?"
+
+| Key | Action |
+|---|---|
+| `y` | Leave the session |
+| `n` / `Esc` | Stay, with the question and what you typed as they were |
 
 ### Lesson cards
 
@@ -273,7 +280,7 @@ In a session, `Esc` goes back to Home (or ends the program, when the session was
 | `p` | Play pronunciation audio |
 | `1`–`9` | Read that example sentence aloud (Examples section, with `tts_command` set) |
 | `↑` / `↓` / `j` / `k` | Scroll |
-| `Esc` / `q` | Leave the lesson (nothing has been started yet) |
+| `Esc` / `q` | Leave the lesson, after asking (nothing has been started yet) |
 
 ### Wrong-answer screen
 
@@ -300,7 +307,7 @@ In a session, `Esc` goes back to Home (or ends the program, when the session was
 | `Ctrl-s` | Submit batch results to WaniKani (just "finish" in `leeches --study`, never submitted). Once submitted — or with `submit_as_you_go`, where that happens by itself — retry any unsent reviews now |
 | `Ctrl-n` | Start next batch (if more reviews are available) |
 | `↑↓` / `j` / `k` | Scroll submission details |
-| `Esc` | Back to Home |
+| `Esc` | Back to Home (asks first if the batch has not been submitted) |
 | `Ctrl-q` | Quit |
 
 ## License

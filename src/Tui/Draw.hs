@@ -120,6 +120,7 @@ drawQueueItem sel q =
 
 drawMain :: AppState -> Widget Name
 drawMain st
+  | stOverlay st == LeaveConfirm = drawLeaveConfirm st
   | stOverlay st == NoOverlay, Just t <- stTeach st = drawTeachCard t st
   | stOverlay st == AllInfo =
       case infoQuestion st of
@@ -592,6 +593,18 @@ drawUserInfo st =
              , txt ("Profile:  " <> Api.userProfileUrl u)
              , padTop (Pad 1) $ hintBox ["Ctrl-u/Esc=close"]
              ]
+
+-- | "Leave?", with what leaving now would cost. The pane is filled, like
+-- the ones it stands in for, so the layout does not jump.
+drawLeaveConfirm :: AppState -> Widget Name
+drawLeaveConfirm st =
+  B.borderWithLabel (str "Leave?") $
+    padBottom Max $ padRight Max $
+      padAll 1 $
+        vBox
+          [ withAttr (attrName "warn") (wideTxtWrap (leaveWarning st))
+          , padTop (Pad 1) $ hintBox ["y=leave", "n/Esc=stay"]
+          ]
 
 drawReviewSchedule :: AppState -> Widget Name
 drawReviewSchedule st =

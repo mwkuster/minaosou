@@ -74,9 +74,12 @@ handleEvent env (VtyEvent ev) = do
   -- Whatever was on screen while the user was thinking gets charged the time
   -- this event ends, so it has to be read before the handler runs.
   let onScreen = Api.subjId <$> onScreenSubject st
-  if stOverlay st /= NoOverlay
-    then handleOverlay env ev
-    else do
+  case stOverlay st of
+    LeaveConfirm   -> handleLeaveConfirm ev
+    AllInfo        -> handleOverlay env ev
+    UserInfo       -> handleOverlay env ev
+    ReviewSchedule -> handleOverlay env ev
+    NoOverlay      -> do
       if | Just t <- stTeach st -> handleTeaching env t ev
          | quizDone (stQuiz st) ->
           case stSubmit st of
@@ -110,10 +113,27 @@ background env report act =
 leave :: SessionExit -> EventM Name AppState ()
 leave how = modify (\st -> st { stLeave = Just how })
 
-leaveSession, quitApp, leaveForNextBatch :: EventM Name AppState ()
-leaveSession      = leave Back
+quitApp, leaveForNextBatch :: EventM Name AppState ()
 quitApp           = leave QuitApp
 leaveForNextBatch = leave NextBatch
+
+-- | Esc where it means "out of this session": asks first where leaving
+-- would drop something, leaves at once where it would not ('requestLeave').
+askToLeave :: EventM Name AppState ()
+askToLeave = modify requestLeave
+
+-- | "Leave?" is on screen. Only @y@ leaves. Enter does not, although it
+-- confirms a submission: it is the key pressed all through a session, and a
+-- stray Esc followed by the Enter meant for an answer must not be a way
+-- out. Neither does a second Esc, which takes the question away again.
+handleLeaveConfirm :: V.Event -> EventM Name AppState ()
+handleLeaveConfirm ev =
+  case ev of
+    V.EvKey (V.KChar c) [] | c `elem` ("yY" :: String) -> modify (answerLeave True)
+                           | c `elem` ("nN" :: String) -> modify (answerLeave False)
+    V.EvKey V.KEsc []               -> modify (answerLeave False)
+    V.EvKey (V.KChar 'q') [V.MCtrl] -> quitApp
+    _                               -> pure ()
 
 -- | Read the background delivery's current state into the session.
 pollSync :: SessionEnv -> EventM Name AppState ()
@@ -164,7 +184,7 @@ handleSubmitting :: V.Event -> EventM Name AppState ()
 handleSubmitting ev =
   case ev of
     V.EvKey (V.KChar 'q') [V.MCtrl] -> quitApp
-    V.EvKey V.KEsc []               -> leaveSession
+    V.EvKey V.KEsc []               -> askToLeave
     _                               -> pure ()
 
 -- | Close out the interval that just ended: charge it to the item that was on
@@ -262,9 +282,9 @@ handleTeaching env t ev =
     V.EvKey (V.KChar 'p') [] -> playTaught
     V.EvKey (V.KChar 'p') [V.MCtrl] -> playTaught
     V.EvKey (V.KChar 'u') []        -> modify $ \st -> st { stOverlay = UserInfo }
-    V.EvKey (V.KChar 'q') [] -> leaveSession
+    V.EvKey (V.KChar 'q') [] -> askToLeave
     V.EvKey (V.KChar 'q') [V.MCtrl] -> quitApp
-    V.EvKey V.KEsc []        -> leaveSession
+    V.EvKey V.KEsc []        -> askToLeave
     _ | Just n <- sentenceKey ev  -> readSentence env n
       | Just d <- verticalStep ev -> vScrollBy (viewportScroll MainViewport) d
       | otherwise                 -> pure ()
@@ -425,7 +445,7 @@ handleDone :: SessionEnv -> V.Event -> EventM Name AppState ()
 handleDone env ev =
   case ev of
     V.EvKey (V.KChar 'q') [V.MCtrl] -> quitApp
-    V.EvKey V.KEsc []               -> leaveSession
+    V.EvKey V.KEsc []               -> askToLeave
     V.EvKey (V.KChar 'u') [V.MCtrl] ->
       modify $ \st -> st { stOverlay = UserInfo }
     V.EvKey (V.KChar 'v') [V.MCtrl] -> openReviewSchedule env
@@ -447,7 +467,7 @@ handleNormal env ev =
     Just action -> action
     Nothing -> case ev of
       V.EvKey (V.KChar 'q') [V.MCtrl] -> quitApp
-      V.EvKey V.KEsc []               -> leaveSession
+      V.EvKey V.KEsc []               -> askToLeave
 
       V.EvKey V.KEnter [] -> do
         st <- get

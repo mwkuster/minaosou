@@ -63,6 +63,10 @@ module Tui.State
   , currentQuestion
   , infoQuestion
   , overlayViewport
+  , leavingLoses
+  , requestLeave
+  , answerLeave
+  , leaveWarning
   , openSchedule
   , applyScheduleDone
   , submitResult
@@ -551,7 +555,13 @@ data Name = QueueList | InfoViewport | UserViewport | ReviewViewport | DoneViewp
   | ScreenViewport  -- ^ the scrolling body of an application screen (Home, Forecast, …)
   deriving (Ord, Eq, Show)
 
-data Overlay = NoOverlay | AllInfo | UserInfo | ReviewSchedule
+data Overlay
+  = NoOverlay
+  | AllInfo
+  | UserInfo
+  | ReviewSchedule
+  | LeaveConfirm
+    -- ^ "Leave?", asked where leaving would drop something ('requestLeave').
   deriving (Show, Eq)
 
 -- | Custom Brick event injected from background threads.
@@ -834,7 +844,92 @@ overlayViewport o =
     AllInfo        -> Just InfoViewport
     UserInfo       -> Just UserViewport
     ReviewSchedule -> Just ReviewViewport
+    LeaveConfirm   -> Nothing
     NoOverlay      -> Nothing
+
+--------------------------------------------------------------------------------
+-- Leaving
+--------------------------------------------------------------------------------
+
+-- | Whether leaving the session now would drop something: the quiz, or the
+-- lesson cards before it, is not through; or it is, and its batch still
+-- waits to be submitted or recorded. Once a submission has been started
+-- there is nothing left to lose -- every review is in the outbox before it
+-- is sent -- and a session that hands its items over as they are completed
+-- has handed over all of them by the time its quiz is done.
+leavingLoses :: AppState -> Bool
+leavingLoses st
+  | not (quizDone (stQuiz st))       = True
+  | deliversAsCompleted (stKind st)  = False
+  | otherwise                        = stSubmit st `elem` [NotSubmitted, Confirming]
+
+-- | Esc, or @q@ on a lesson card, where it means leaving the session. Where
+-- that would drop something it only asks ('LeaveConfirm') and the answer
+-- decides ('answerLeave'); where nothing is lost the session is left at
+-- once. Leaving used to be a single Esc everywhere, a key that is also the
+-- way out of every overlay and of the wrong-answer screen.
+requestLeave :: AppState -> AppState
+requestLeave st
+  | leavingLoses st = st { stOverlay = LeaveConfirm }
+  | otherwise       = st { stLeave = Just Back }
+
+-- | The answer to "Leave?". Yes leaves; no puts the session back as it was,
+-- typed input and all.
+answerLeave :: Bool -> AppState -> AppState
+answerLeave yes st = st
+  { stOverlay = NoOverlay
+  , stLeave   = if yes then Just Back else stLeave st
+  }
+
+-- | What leaving now would cost, in the words of this kind of session.
+-- Shown with the question.
+leaveWarning :: AppState -> Text
+leaveWarning st = case stKind st of
+  LeechPractice ->
+    "Nothing of this practice round has been recorded. Leaving now drops it, \
+    \and the same items come up again in the next round."
+  Lessons
+    | isJust (stTeach st) ->
+        "No lesson has been started yet. The same items will be offered again."
+    | finished == 0 ->
+        "No lesson of this batch is finished yet. " <> allOf "stays" "stay" <> " in your lessons."
+    | otherwise ->
+        done "lesson" <> " finished and handed over to WaniKani. "
+        <> theRest "stays" "stay" <> " in your lessons."
+  Reviews AsCompleted
+    | finished == 0 ->
+        "No item of this batch is finished yet. " <> allOf "stays" "stay"
+        <> " due, and what you have answered so far is not kept."
+    | otherwise ->
+        done "item" <> " finished and handed over to WaniKani. " <> theRest "stays" "stay"
+        <> " due, and what you have answered on " <> (if rest == 1 then "it" else "them")
+        <> " so far is not kept."
+  Reviews AtEnd
+    | quizDone (stQuiz st) ->
+        "This batch has not been submitted yet (Ctrl-s does that). Leaving now drops its \
+        \answers, and " <> T.toLower (allOf "stays" "stay") <> " due."
+    | otherwise ->
+        "Nothing of this batch has been sent to WaniKani: with submit_as_you_go off, a batch \
+        \goes out when it is finished. " <> allOf "stays" "stay"
+        <> " due, and the answers given so far are not kept."
+  where
+    items    = M.elems (qzProgress (stQuiz st))
+    total    = length items
+    finished = length (filter itemComplete items)
+    rest     = total - finished
+    num      = T.pack . show
+    -- "3 of 30 items are", "1 of 30 items is"
+    done what = num finished <> " of " <> num total <> " " <> what <> (if total == 1 then "" else "s")
+                <> (if finished == 1 then " is" else " are")
+    -- "The other 27 stay", "The other one stays"
+    theRest one many
+      | rest == 1 = "The other one " <> one
+      | otherwise = "The other " <> num rest <> " " <> many
+    -- "All 30 stay", "Both stay", "It stays"
+    allOf one many
+      | total == 1 = "It " <> one
+      | total == 2 = "Both " <> many
+      | otherwise  = "All " <> num total <> " " <> many
 
 --------------------------------------------------------------------------------
 -- Progress / submissions
