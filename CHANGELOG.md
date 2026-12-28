@@ -1,6 +1,6 @@
 # Revision history for minaosou
 
-## Unreleased
+## 2.1.1 -- 2026-12-28
 
 * **`Esc` asks before it leaves a session.** Where leaving would drop something -- questions or lesson cards still to go, or a finished batch that has not been submitted -- `Esc` (and `q` on a lesson card) now opens a "Leave?" window that says what would be lost: `y` leaves, `n` or `Esc` stays, and nothing else does anything, `Enter` included. A session whose batch has been submitted is still left with a single `Esc`.
 * `Esc` on the wrong-answer screen no longer puts the question back as though it had not been answered, with no miss recorded. It asks "Leave?" like everywhere else, and staying comes back to the wrong answer. To take a wrong answer back there are `Ctrl-o` (it was right) and `Ctrl-r` (ask again later, no penalty), as before.
