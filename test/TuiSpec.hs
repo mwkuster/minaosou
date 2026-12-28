@@ -606,6 +606,17 @@ spec = do
     it "asks on a lesson card too" $
       how (Tui.requestLeave cards) `shouldBe` (Tui.LeaveConfirm, Nothing)
 
+    -- Esc on the wrong-answer screen used to put the question back as
+    -- though it had not been answered.
+    describe "from a wrong answer" $ do
+      let wrong  = answerWith "zzz" midway
+          stayed = Tui.answerLeave False (Tui.requestLeave wrong)
+      it "asks, like anywhere else" $
+        how (Tui.requestLeave wrong) `shouldBe` (Tui.LeaveConfirm, Nothing)
+      it "comes back to the wrong answer on no, not to a question never asked" $
+        (standing wrong, standing stayed) `shouldBe`
+          (ShowingWrong "zzz" ["Sun", "Day"], ShowingWrong "zzz" ["Sun", "Day"])
+
     describe "once the quiz is done" $ do
       it "asks while the batch has not been submitted" $
         how (Tui.requestLeave over) `shouldBe` (Tui.LeaveConfirm, Nothing)

@@ -747,7 +747,7 @@ normalHintWidget q st =
       hintBox $
         [ "Ctrl-o=override correct", "Ctrl-r=requeue (no penalty)", "Enter=requeue (wrong)" ]
         ++ [ "Ctrl-y=add synonym" | qKind q == QMeaning ]
-        ++ [ "Ctrl-a=all info", "Ctrl-u=user", "Ctrl-v=reviews", "↑↓=scroll" ]
+        ++ [ "Ctrl-a=all info", "Ctrl-u=user", "Ctrl-v=reviews", "↑↓=scroll", "Esc=back" ]
         ++ [ "Ctrl-p=play audio" | hasAudio q st ]
     SynonymEntry _ _ ->
       hintBox [ "Enter=add to WaniKani", "Esc=cancel" ]

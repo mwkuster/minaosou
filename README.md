@@ -290,6 +290,7 @@ In a session, `Esc` goes back to Home (or ends the program, when the session was
 | `Ctrl-o` | Override as correct |
 | `Ctrl-r` | Requeue without penalty |
 | `↑` / `↓` | Scroll (if the mnemonic/hints don't fit) |
+| `Esc` | Leave the session, after asking; if you stay, the wrong answer is still there |
 
 ### Overlays (all-info, user, reviews)
 

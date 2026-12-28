@@ -371,8 +371,13 @@ handleWrongAnswer env ev =
 
       V.EvKey V.KEnter [] -> resolveCurrent Missed
 
-      V.EvKey V.KEsc [] ->
-        modify (setPhase Asking) >> resetMainScroll
+      -- Out of the session, as from the question. This used to go back to
+      -- the question as though it had never been answered, with no miss
+      -- recorded -- and with the leave window in front of it, saying "stay"
+      -- did the same. The wrong answer is left standing: staying comes back
+      -- to this screen, where the miss is still to be accepted (Enter),
+      -- overridden or put off.
+      V.EvKey V.KEsc [] -> askToLeave
 
       _ -> pure ()
 
