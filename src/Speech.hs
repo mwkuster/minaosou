@@ -19,6 +19,7 @@ module Speech
   , playWith
   ) where
 
+import Control.Concurrent (forkIO)
 import Control.Concurrent.Async (concurrently)
 import Control.Exception (IOException, throwIO, try)
 import Control.Monad (unless, void)
@@ -36,9 +37,10 @@ import System.Directory
   , getXdgDirectory, renameFile )
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>))
-import System.IO (hClose, hSetBinaryMode)
+import System.Info (os)
+import System.IO (IOMode(ReadWriteMode), hClose, hSetBinaryMode, withFile)
 import System.Process
-  ( CreateProcess(..), StdStream(..), createProcess, shell, spawnProcess, waitForProcess )
+  ( CreateProcess(..), StdStream(..), createProcess, proc, shell, waitForProcess )
 
 speechCacheDir :: IO FilePath
 speechCacheDir = getXdgDirectory XdgCache ("minaosou" </> "speech")
@@ -106,9 +108,28 @@ speak player command text = do
 
 -- | Start the audio player command on a file or a URL, which goes last on
 -- its command line, and do not wait for it to finish.
+--
+-- The player is given no terminal: its input, output and errors are the
+-- null device. It used to inherit ours, and a player that takes keys from
+-- its terminal -- mpv does -- then read the keystrokes meant for minaosou
+-- for as long as it ran: about half of what was typed while a clip played
+-- went missing, Esc included, and a @p@ or a space among them paused the
+-- player, which then stayed and went on taking keys. Nothing it prints can
+-- land on the screen either.
 playWith :: String -> String -> IO ()
-playWith player target = void (spawnProcess exe (args ++ [target]))
+playWith player target = do
+  ph <- withFile nullDevice ReadWriteMode $ \nowhere -> do
+    (_, _, _, ph) <- createProcess (proc exe (args ++ [target]))
+      { std_in = UseHandle nowhere, std_out = UseHandle nowhere, std_err = UseHandle nowhere }
+    pure ph
+  -- Wait for it off to the side, so that a finished player is collected
+  -- rather than left behind as a dead process for the rest of the run.
+  void (forkIO (void (waitForProcess ph)))
   where
     (exe, args) = case words player of
       []       -> ("mpv", [])
       (w : ws) -> (w, ws)
+
+-- | Where input comes from and output goes to when there is to be none.
+nullDevice :: FilePath
+nullDevice = if os == "mingw32" then "NUL" else "/dev/null"

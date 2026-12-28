@@ -31,6 +31,8 @@ lesson_batch_size=5
 
 `audio_player` is optional. If set, Ctrl-p plays the WaniKani pronunciation audio during reading questions (vocabulary only). The URL is appended as the last argument to the command.
 
+The player is started by `Speech.playWith`, for pronunciation audio and sentences read aloud alike, with the null device as its input, output and errors, and is waited for in a thread of its own. **Never start a child process on the terminal while the TUI runs.** Until 2026-12-28 the player inherited it, and mpv reads keys from its terminal: with a clip playing, the app got 9 of 20 typed letters and lost the first `Esc`; a `p` or a space that mpv caught paused it, and it then stayed and kept taking keys -- which looks exactly like a frozen session whose clock still runs. Each finished player was also left as a zombie.
+
 Run tests: `cabal test`
 
 ## Architecture

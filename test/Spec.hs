@@ -3,6 +3,7 @@
 module Main (main) where
 
 import Test.Hspec
+import Control.Concurrent (threadDelay)
 import Control.Exception
   ( ErrorCall(..), SomeException, AsyncException(ThreadKilled)
   , bracket, throwIO, toException, try )
@@ -15,14 +16,14 @@ import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Time (UTCTime(..), addUTCTime, fromGregorian, getCurrentTime, secondsToDiffTime)
+import Data.Time (UTCTime(..), addUTCTime, diffUTCTime, fromGregorian, getCurrentTime, secondsToDiffTime)
 import qualified Network.HTTP.Client as HC
 import qualified Network.HTTP.Client.Internal as HCI
 import qualified Network.HTTP.Req as Req
 import Network.HTTP.Types (Status(..), http11)
 import System.Directory
-  ( createDirectoryIfMissing, doesFileExist, getTemporaryDirectory
-  , removeDirectoryRecursive )
+  ( createDirectoryIfMissing, doesFileExist, getPermissions, getTemporaryDirectory
+  , removeDirectoryRecursive, setOwnerExecutable, setPermissions )
 import System.FilePath ((</>))
 import Data.Time.LocalTime (hoursToTimeZone, utc)
 import qualified Romaji
@@ -1095,6 +1096,34 @@ speechSpec = describe "Speech" $ do
       either (\(e :: SomeException) -> take 41 (show e)) (const "no failure") r
         `shouldBe` "user error (tts_command produced no audio"
       doesFileExist (dir </> Speech.cacheKey "true" sentence) >>= (`shouldBe` False)
+
+  describe "playWith" $ do
+    -- The player used to be started on minaosou's own terminal, and one that
+    -- reads its terminal (mpv does) took the keys typed while it played.
+    it "gives the player nothing to read, whatever our own input is" $ withTempDir $ \dir -> do
+      let player = dir </> "player.sh"
+          clip   = dir </> "clip"
+      -- Reads its input to the end, which never comes on a terminal or an
+      -- open pipe, and then says that it got there.
+      writeFile player "#!/bin/sh\ncat > \"$1.heard\"\necho done > \"$1.done\"\n"
+      getPermissions player >>= setPermissions player . setOwnerExecutable True
+      Speech.playWith player clip
+      finished <- eventually (doesFileExist (clip <> ".done"))
+      finished `shouldBe` True
+      readFile (clip <> ".heard") >>= (`shouldBe` "")
+
+    it "does not wait for the player to finish" $ do
+      before <- getCurrentTime
+      Speech.playWith "sleep" "2"
+      after <- getCurrentTime
+      (diffUTCTime after before < 1) `shouldBe` True
+
+-- | Whether the condition came true within five seconds.
+eventually :: IO Bool -> IO Bool
+eventually check = go (100 :: Int)
+  where
+    go 0 = check
+    go n = check >>= \ok -> if ok then pure True else threadDelay 50000 >> go (n - 1)
 
 jsonStoreSpec :: Spec
 jsonStoreSpec = describe "JsonStore" $ do

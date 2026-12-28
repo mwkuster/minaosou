@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Keys typed while pronunciation audio or a sentence read aloud was playing could go missing, `Esc` included, so that a session seemed to have frozen; a `p` or a space among them paused the player, which then stayed and went on taking keys. The audio player was started on minaosou's own terminal, and a player that reads its terminal -- mpv does -- took the keystrokes. It is now started without a terminal. A finished player also no longer stays behind as a dead process until minaosou exits.
 * Leaving a leech practice round with `Esc` while it was still loading no longer skips that round for the rest of the run. Home also no longer answers "No leeches to practise" right after such an `Esc`, or after a full pass through the leeches: practice starts again from the list as it then stands.
 * `Ctrl-v` in a session opens the review schedule at once and fetches it in the background. It used to hold the whole screen still until WaniKani answered or the retries ran out.
 * On the Forecast screen, `←`/`→` step from the pace the report shows, also when that is the assumed 10 lessons a day (no lessons started in the last 30 days); they used to jump to 2.
